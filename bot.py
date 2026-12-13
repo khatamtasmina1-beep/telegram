@@ -3,10 +3,13 @@ import io
 import re
 import math
 import time
+import html
 import random
 import shutil
 import asyncio
 import logging
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 from telethon import TelegramClient
@@ -22,11 +25,7 @@ from telethon.tl.types import (
     InputMediaUploadedDocument,
     DocumentAttributeVideo,
 )
-from telegram import (
-    Update,
-    ReplyKeyboardMarkup,
-    KeyboardButton,
-)
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.error import RetryAfter, BadRequest
 from telegram.ext import (
     ApplicationBuilder,
@@ -41,8 +40,6 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
-
-# Silence noisy Telethon/HTTPX logs
 logging.getLogger("telethon").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -84,17 +81,14 @@ ALLOWED_USER_IDS = {
     if uid.strip()
 }
 
-# Optional proxy for Railway if needed (e.g., http://user:pass@host:port or socks5://...)
 PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None
-
 PARALLEL_WORKERS = int(os.environ.get("PARALLEL_WORKERS", 4))
 CHUNK_SIZE_KB = 512
 SINGLE_FILE_DELAY = 1.5
 UPLOAD_TIMEOUT = 1800.0
-MAX_PREFETCH_QUEUE = 2  # Keeps at most 2 downloaded videos buffered on Railway disk at once
+MAX_PREFETCH_QUEUE = 2
 # =================================================
 
-# Railway-safe writable directory (/tmp on Linux, script folder on Windows)
 BASE_DIR = (
     os.path.join("/tmp", "tg_media_pipeline")
     if os.name != "nt"
@@ -107,7 +101,6 @@ os.makedirs(SESSION_DIR, exist_ok=True)
 SESSION_PATH = os.path.join(SESSION_DIR, "indianreelsszz_bot")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-
 HELP_BTN_TEXT = "📋 Send Links"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [[KeyboardButton(HELP_BTN_TEXT)]],
@@ -132,11 +125,88 @@ cpu_semaphore = asyncio.Semaphore(2)
 is_running = False
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
 
+# ================= LIVE WEB STATUS STATE =================
+STATUS_STATE = {
+    "status": "Idle — Ready for links",
+    "total": 0,
+    "completed": 0,
+    "downloading": "None",
+    "uploading": "None",
+    "upload_percent": 0.0,
+    "upload_speed": "0.00 MB/s",
+    "upload_eta": "0.0s",
+    "recent_logs": [],
+}
+
+
+def push_web_log(msg: str):
+    timestamp = time.strftime("%H:%M:%S")
+    STATUS_STATE["recent_logs"].append(f"[{timestamp}] {msg}")
+    if len(STATUS_STATE["recent_logs"]) > 40:
+        STATUS_STATE["recent_logs"] = STATUS_STATE["recent_logs"][-40:]
+
+
+class StatusPageHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        pct = STATUS_STATE["upload_percent"]
+        logs_html = "\n".join(
+            html.escape(line) for line in reversed(STATUS_STATE["recent_logs"])
+        ) or "No activity yet. Send links to your Telegram bot to begin."
+
+        page = f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="refresh" content="3">
+  <title>Telegram Media Pipeline Status</title>
+  <style>
+    body {{ background:#0d1117; color:#e6edf3; font-family:Consolas,monospace; padding:24px; margin:0; }}
+    .card {{ background:#161b22; border:1px solid #30363d; border-radius:8px; padding:18px; margin-bottom:16px; }}
+    h2 {{ margin:0 0 12px 0; color:#58a6ff; }}
+    .row {{ margin:6px 0; font-size:14px; }}
+    .label {{ color:#8b949e; display:inline-block; width:150px; }}
+    .bar-bg {{ background:#21262d; border-radius:6px; height:18px; width:100%; overflow:hidden; margin-top:8px; }}
+    .bar-fill {{ background:#2ea043; height:100%; width:{pct:.1f}%; transition:width 0.3s; }}
+    pre {{ background:#010409; border:1px solid #30363d; padding:14px; border-radius:6px; max-height:380px; overflow-y:auto; font-size:13px; line-height:1.45; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Telegram Download &rarr; Upload Pipeline (Auto-refreshes every 3s)</h2>
+    <div class="row"><span class="label">State:</span> <b>{html.escape(STATUS_STATE["status"])}</b></div>
+    <div class="row"><span class="label">Batch Progress:</span> {STATUS_STATE["completed"]} / {STATUS_STATE["total"]} links</div>
+    <div class="row"><span class="label">Downloading:</span> {html.escape(STATUS_STATE["downloading"])}</div>
+    <div class="row"><span class="label">Uploading:</span> {html.escape(STATUS_STATE["uploading"])}</div>
+    <div class="row"><span class="label">Upload Speed:</span> {html.escape(STATUS_STATE["upload_speed"])} &nbsp;|&nbsp; <b>ETA:</b> {html.escape(STATUS_STATE["upload_eta"])} &nbsp;|&nbsp; <b>{pct:.1f}%</b></div>
+    <div class="bar-bg"><div class="bar-fill"></div></div>
+  </div>
+  <div class="card">
+    <h2>Live Logs</h2>
+    <pre>{logs_html}</pre>
+  </div>
+</body>
+</html>"""
+        body = page.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_web_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = ThreadingHTTPServer(("0.0.0.0", port), StatusPageHandler)
+    logger.info(f"Live status web server listening on 0.0.0.0:{port}")
+    server.serve_forever()
+# =========================================================
+
 
 # ================= PARALLEL CHUNK UPLOAD ENGINE =================
 class ParallelUploadSender:
-    """Manages a pool of parallel MTProtoSender connections to saturate upload bandwidth."""
-
     def __init__(self, client: TelegramClient, connection_count: int = PARALLEL_WORKERS):
         self.client = client
         self.connection_count = connection_count
@@ -178,14 +248,18 @@ class ParallelUploadSender:
 async def parallel_upload_file(
     client: TelegramClient,
     file_path: str,
+    progress_callback=None,
     workers: int = PARALLEL_WORKERS,
 ):
-    """Uploads a file using parallel MTProto connections and 512 KB chunks."""
     file_size = os.path.getsize(file_path)
     file_name = os.path.basename(file_path)
 
     if file_size < 10 * 1024 * 1024 or workers <= 1:
-        return await client.upload_file(file_path, part_size_kb=CHUNK_SIZE_KB)
+        return await client.upload_file(
+            file_path,
+            part_size_kb=CHUNK_SIZE_KB,
+            progress_callback=progress_callback,
+        )
 
     part_size = CHUNK_SIZE_KB * 1024
     part_count = math.ceil(file_size / part_size)
@@ -199,11 +273,14 @@ async def parallel_upload_file(
     for part_index in range(part_count):
         queue.put_nowait(part_index)
 
+    uploaded_bytes = 0
+    progress_lock = asyncio.Lock()
     file_lock = asyncio.Lock()
 
     try:
         with open(file_path, "rb") as f:
             async def worker(sender: MTProtoSender):
+                nonlocal uploaded_bytes
                 while True:
                     try:
                         part_index = queue.get_nowait()
@@ -239,6 +316,11 @@ async def parallel_upload_file(
                             if attempt == 4:
                                 raise
                             await asyncio.sleep(1.5 * (attempt + 1))
+
+                    async with progress_lock:
+                        uploaded_bytes += len(chunk)
+                        if progress_callback:
+                            progress_callback(min(uploaded_bytes, file_size), file_size)
 
                     queue.task_done()
 
@@ -393,7 +475,6 @@ async def resolve_channels():
 
 
 async def forward_to_channels(uploaded_msg):
-    """Copies the uploaded media to all FORWARD_CHANNELS without the 'Forwarded from' tag or caption."""
     if uploaded_msg is None or uploaded_msg.media is None:
         return
 
@@ -404,7 +485,7 @@ async def forward_to_channels(uploaded_msg):
                 target = await telethon_client.get_entity(channel)
                 forward_entities[channel] = target
             except Exception as e:
-                logger.error(f"Forward failed to {channel} (entity lookup): {e}")
+                logger.error(f"Forward failed to {channel}: {e}")
                 continue
 
         for attempt in range(3):
@@ -419,7 +500,9 @@ async def forward_to_channels(uploaded_msg):
                     ),
                     timeout=45.0,
                 )
-                logger.info(f"[Copied without forward tag] -> {channel}")
+                msg = f"Copied without forward tag -> {channel}"
+                logger.info(msg)
+                push_web_log(msg)
                 break
             except FloodWaitError as fw:
                 await asyncio.sleep(fw.seconds + 5)
@@ -444,8 +527,6 @@ def sanitize_image_to_jpeg_bytes(file_path: str) -> io.BytesIO:
             img = img.convert("RGB")
 
         w, h = img.size
-        if w < 10 or h < 10:
-            raise ValueError(f"Image too small ({w}x{h})")
         if max(w, h) > 2560:
             img.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
 
@@ -457,46 +538,43 @@ def sanitize_image_to_jpeg_bytes(file_path: str) -> io.BytesIO:
 
 
 def extract_video_meta_and_thumb(file_path: str):
-    """Extracts exact video dimensions, duration, and a non-black JPEG thumbnail."""
     duration, width, height = 1, 720, 1280
     thumb_buf = None
 
     if HAS_CV2:
         cap = cv2.VideoCapture(file_path)
         try:
-            if not cap.isOpened():
-                raise ValueError("OpenCV could not open video stream")
+            if cap.isOpened():
+                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                fps = cap.get(cv2.CAP_PROP_FPS)
+                frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
 
-            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                if w > 0 and h > 0:
+                    width, height = w, h
+                if fps and fps > 0 and frame_count and frame_count > 0:
+                    duration = max(1, int(round(frame_count / fps)))
 
-            if w > 0 and h > 0:
-                width, height = w, h
-            if fps and fps > 0 and frame_count and frame_count > 0:
-                duration = max(1, int(round(frame_count / fps)))
+                ret, frame = cap.read()
+                if ret and frame is not None and frame.mean() < 12 and frame_count > 15:
+                    target_frame = min(int(frame_count * 0.1), int(fps) if fps > 0 else 15)
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+                    ret2, frame2 = cap.read()
+                    if ret2 and frame2 is not None:
+                        frame = frame2
 
-            ret, frame = cap.read()
-            if ret and frame is not None and frame.mean() < 12 and frame_count > 15:
-                target_frame = min(int(frame_count * 0.1), int(fps) if fps > 0 else 15)
-                cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-                ret2, frame2 = cap.read()
-                if ret2 and frame2 is not None:
-                    frame = frame2
+                if ret and frame is not None:
+                    max_side = max(frame.shape[0], frame.shape[1])
+                    if max_side > 320:
+                        scale = 320.0 / max_side
+                        new_w = max(1, int(frame.shape[1] * scale))
+                        new_h = max(1, int(frame.shape[0] * scale))
+                        frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
-            if ret and frame is not None:
-                max_side = max(frame.shape[0], frame.shape[1])
-                if max_side > 320:
-                    scale = 320.0 / max_side
-                    new_w = max(1, int(frame.shape[1] * scale))
-                    new_h = max(1, int(frame.shape[0] * scale))
-                    frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-                ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-                if ok:
-                    thumb_buf = io.BytesIO(encoded.tobytes())
-                    thumb_buf.name = "thumb.jpg"
+                    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                    if ok:
+                        thumb_buf = io.BytesIO(encoded.tobytes())
+                        thumb_buf.name = "thumb.jpg"
         finally:
             cap.release()
 
@@ -516,12 +594,43 @@ def extract_video_meta_and_thumb(file_path: str):
 
 
 async def upload_and_wrap_media(file_path: str):
-    """Uploads a single photo or streamable video using parallel chunk connections."""
     name = os.path.basename(file_path)
     ext = os.path.splitext(file_path)[1].lower()
+    file_size = os.path.getsize(file_path)
 
     for attempt in range(3):
+        start_time = time.time()
+        last_log_time = 0.0
+
+        def log_upload_progress(current: int, total: int):
+            nonlocal last_log_time
+            now = time.time()
+            elapsed = max(0.001, now - start_time)
+            speed_mbps = (current / elapsed) / (1024 * 1024)
+            pct = (current / total * 100.0) if total > 0 else 0.0
+            eta = ((total - current) / (current / elapsed)) if current > 0 else 0.0
+
+            STATUS_STATE["upload_percent"] = pct
+            STATUS_STATE["upload_speed"] = f"{speed_mbps:.2f} MB/s"
+            STATUS_STATE["upload_eta"] = f"{eta:.1f}s"
+
+            if now - last_log_time < 5.0 and current < total:
+                return
+            last_log_time = now
+            cur_mb = current / (1024 * 1024)
+            tot_mb = total / (1024 * 1024)
+            line = (
+                f"[UPLOADING {PARALLEL_WORKERS}x] {name} | {pct:.1f}% "
+                f"({cur_mb:.1f}/{tot_mb:.1f} MB) | Speed: {speed_mbps:.2f} MB/s | ETA: {eta:.1f}s"
+            )
+            logger.info(line)
+            push_web_log(line)
+
         try:
+            start_msg = f"[UPLOAD START] {name} ({file_size / (1024 * 1024):.2f} MB)"
+            logger.info(start_msg)
+            push_web_log(start_msg)
+
             if ext in IMAGE_EXTS:
                 if HAS_PIL:
                     async with cpu_semaphore:
@@ -530,12 +639,20 @@ async def upload_and_wrap_media(file_path: str):
                             timeout=15.0,
                         )
                     uploaded_file = await asyncio.wait_for(
-                        telethon_client.upload_file(jpeg_buf, part_size_kb=CHUNK_SIZE_KB),
+                        telethon_client.upload_file(
+                            jpeg_buf,
+                            part_size_kb=CHUNK_SIZE_KB,
+                            progress_callback=log_upload_progress,
+                        ),
                         timeout=120.0,
                     )
                 else:
                     uploaded_file = await asyncio.wait_for(
-                        telethon_client.upload_file(file_path, part_size_kb=CHUNK_SIZE_KB),
+                        telethon_client.upload_file(
+                            file_path,
+                            part_size_kb=CHUNK_SIZE_KB,
+                            progress_callback=log_upload_progress,
+                        ),
                         timeout=120.0,
                     )
                 return InputMediaUploadedPhoto(file=uploaded_file)
@@ -550,7 +667,10 @@ async def upload_and_wrap_media(file_path: str):
                 uploaded_file, uploaded_thumb = await asyncio.wait_for(
                     asyncio.gather(
                         parallel_upload_file(
-                            telethon_client, file_path, workers=PARALLEL_WORKERS
+                            telethon_client,
+                            file_path,
+                            progress_callback=log_upload_progress,
+                            workers=PARALLEL_WORKERS,
                         ),
                         telethon_client.upload_file(thumb_buf),
                     ),
@@ -559,7 +679,10 @@ async def upload_and_wrap_media(file_path: str):
             else:
                 uploaded_file = await asyncio.wait_for(
                     parallel_upload_file(
-                        telethon_client, file_path, workers=PARALLEL_WORKERS
+                        telethon_client,
+                        file_path,
+                        progress_callback=log_upload_progress,
+                        workers=PARALLEL_WORKERS,
                     ),
                     timeout=UPLOAD_TIMEOUT,
                 )
@@ -575,7 +698,9 @@ async def upload_and_wrap_media(file_path: str):
                 supports_streaming=True,
                 nosound=False,
             )
-            logger.info(f"[Uploaded Video] {name} ({width}x{height}, {duration}s)")
+            done_msg = f"[UPLOAD COMPLETE] {name} ({width}x{height}, {duration}s)"
+            logger.info(done_msg)
+            push_web_log(done_msg)
             return InputMediaUploadedDocument(
                 file=uploaded_file,
                 thumb=uploaded_thumb,
@@ -591,7 +716,6 @@ async def upload_and_wrap_media(file_path: str):
             if attempt == 2:
                 logger.error(f"[Upload failed after 3 timeouts] {name}")
                 return None
-            logger.warning(f"[Timeout retry {attempt + 1}/3] {name}: {net_err}")
             await asyncio.sleep(2)
         except Exception as err:
             logger.error(f"[Upload error] {name}: {err}")
@@ -607,6 +731,11 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
         await resolve_channels()
 
         total = len(urls)
+        STATUS_STATE["status"] = "Running"
+        STATUS_STATE["total"] = total
+        STATUS_STATE["completed"] = 0
+        push_web_log(f"Started batch of {total} links")
+
         await safe_send(bot, chat_id, f"{total} links found")
 
         upload_queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_PREFETCH_QUEUE)
@@ -618,31 +747,33 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                 item_dir = os.path.join(DOWNLOAD_DIR, f"item_{int(time.time())}_{idx}")
                 probed_name = await asyncio.to_thread(_probe_filename_sync, url)
 
-                # 2nd message: downloading {link | filename}
+                STATUS_STATE["downloading"] = f"[{idx}/{total}] {probed_name}"
+                push_web_log(f"[DOWNLOADING {idx}/{total}] {url} | {probed_name}")
+
                 dl_msg = await safe_send(
-                    bot, chat_id, f"⬇️ 𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 : \n\n {url} | {probed_name}"
+                    bot, chat_id, f"downloading {url} | {probed_name}"
                 )
 
                 try:
                     file_path, filename = await asyncio.to_thread(
                         _download_single_url_sync, url, item_dir
                     )
-                    # Delete 2nd message immediately after download
+                    push_web_log(f"[DOWNLOAD DONE {idx}/{total}] {filename}")
                     await safe_delete(dl_msg)
-
-                    # Hand off to uploader worker and immediately start downloading next link
                     await upload_queue.put((url, file_path, filename, item_dir))
 
                 except Exception as dl_err:
                     logger.error(f"Download failed for {url}: {dl_err}")
+                    push_web_log(f"[DOWNLOAD FAILED] {url}: {dl_err}")
                     await safe_delete(dl_msg)
                     shutil.rmtree(item_dir, ignore_errors=True)
                     fail_msg = await safe_send(
-                        bot, chat_id, f"✅  𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 : {url} | FAILED ({dl_err})"
+                        bot, chat_id, f"done processing {url} | FAILED ({dl_err})"
                     )
                     if fail_msg:
                         done_messages.append(fail_msg)
 
+            STATUS_STATE["downloading"] = "All downloads finished"
             await upload_queue.put(None)
 
         async def uploader_worker():
@@ -653,10 +784,11 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                     break
 
                 url, file_path, filename, item_dir = job
+                STATUS_STATE["uploading"] = filename
+                STATUS_STATE["upload_percent"] = 0.0
 
-                # 3rd message: uploading {link | filename}
                 ul_msg = await safe_send(
-                    bot, chat_id, f"⬆️ 𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 : \n\n {url} | {filename}"
+                    bot, chat_id, f"uploading {url} | {filename}"
                 )
 
                 try:
@@ -675,6 +807,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                                 )
                                 await forward_to_channels(uploaded_msg)
                                 completed_items.append((url, filename))
+                                STATUS_STATE["completed"] += 1
                                 break
                             except FloodWaitError as fw:
                                 await asyncio.sleep(fw.seconds + 5)
@@ -683,12 +816,10 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                                     raise
                                 await asyncio.sleep(3)
 
-                    # Delete local file right after uploading and copying
                     if os.path.exists(file_path):
                         os.remove(file_path)
                     shutil.rmtree(item_dir, ignore_errors=True)
 
-                    # Delete 3rd message and send done processing {link | filename}
                     await safe_delete(ul_msg)
                     done_msg = await safe_send(
                         bot, chat_id, f"done processing {url} | {filename}"
@@ -700,6 +831,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
 
                 except Exception as ul_err:
                     logger.error(f"Upload failed for {filename}: {ul_err}")
+                    push_web_log(f"[UPLOAD FAILED] {filename}: {ul_err}")
                     if os.path.exists(file_path):
                         os.remove(file_path)
                     shutil.rmtree(item_dir, ignore_errors=True)
@@ -712,25 +844,26 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                 finally:
                     upload_queue.task_done()
 
+            STATUS_STATE["uploading"] = "None"
+            STATUS_STATE["upload_percent"] = 100.0
+
         await asyncio.gather(downloader_worker(), uploader_worker())
 
-        # Delete all "done processing" messages in current run
         for msg in done_messages:
             await safe_delete(msg)
 
-        # Final message
         if completed_items:
             formatted_list = "\n".join(
                 f"`{link} | {fname}`" for link, fname in completed_items
             )
-            final_text = f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n{formatted_list}"
+            final_text = f"processed all links given by user\n\n{formatted_list}"
         else:
-            final_text = "✅  𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n(No files succeeded)"
+            final_text = "processed all links given by user\n\n(No files succeeded)"
 
         if len(final_text) <= 4000:
             await safe_send(bot, chat_id, final_text, parse_mode="Markdown")
         else:
-            await safe_send(bot, chat_id, "✅  𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n")
+            await safe_send(bot, chat_id, "processed all links given by user\n")
             chunk = ""
             for link, fname in completed_items:
                 line = f"`{link} | {fname}`\n"
@@ -742,8 +875,12 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
             if chunk:
                 await safe_send(bot, chat_id, chunk, parse_mode="Markdown")
 
+        STATUS_STATE["status"] = "Idle — Batch Completed"
+        push_web_log("Batch completed successfully.")
+
     except Exception as fatal_err:
         logger.error(f"Pipeline fatal error: {fatal_err}")
+        STATUS_STATE["status"] = f"Error: {fatal_err}"
         await safe_send(bot, chat_id, f"❌ Error: {fatal_err}")
     finally:
         is_running = False
@@ -830,9 +967,9 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
 
 async def post_init(application):
     await resolve_channels()
-    logger.info(
-        f"Connected to Telegram & resolved {MAIN_CHANNEL} + {len(forward_entities)} forward channels!"
-    )
+    msg = f"Connected to Telegram & resolved {MAIN_CHANNEL} + {len(forward_entities)} forward channels!"
+    logger.info(msg)
+    push_web_log(msg)
 
 
 async def post_shutdown(application):
@@ -841,13 +978,8 @@ async def post_shutdown(application):
 
 
 def main():
-    logger.info(f"Base Temp Folder: {BASE_DIR}")
-    logger.info(f"Main Channel: {MAIN_CHANNEL}")
-    logger.info(f"Forward Channels: {FORWARD_CHANNELS}")
-    logger.info(f"Parallel Workers: {PARALLEL_WORKERS} connections ({CHUNK_SIZE_KB} KB chunks)")
-    logger.info(f"cryptg C-extension: {'Enabled' if HAS_CRYPTG else 'Not installed'}")
-    logger.info(f"Pillow support: {'Enabled' if HAS_PIL else 'Not installed'}")
-    logger.info(f"OpenCV Thumbnails: {'Enabled' if HAS_CV2 else 'Not installed'}")
+    # Start background HTTP server on Render's $PORT first so port check succeeds immediately
+    threading.Thread(target=start_web_server, daemon=True).start()
 
     app = (
         ApplicationBuilder()
