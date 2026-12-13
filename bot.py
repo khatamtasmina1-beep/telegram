@@ -620,7 +620,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
 
                 # 2nd message: downloading {link | filename}
                 dl_msg = await safe_send(
-                    bot, chat_id, f"downloading {url} | {probed_name}"
+                    bot, chat_id, f"⬇️ 𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 : \n\n {url} | {probed_name}"
                 )
 
                 try:
@@ -638,7 +638,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                     await safe_delete(dl_msg)
                     shutil.rmtree(item_dir, ignore_errors=True)
                     fail_msg = await safe_send(
-                        bot, chat_id, f"done processing {url} | FAILED ({dl_err})"
+                        bot, chat_id, f"✅  𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 : {url} | FAILED ({dl_err})"
                     )
                     if fail_msg:
                         done_messages.append(fail_msg)
@@ -656,7 +656,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
 
                 # 3rd message: uploading {link | filename}
                 ul_msg = await safe_send(
-                    bot, chat_id, f"uploading {url} | {filename}"
+                    bot, chat_id, f"⬆️ 𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 : \n\n {url} | {filename}"
                 )
 
                 try:
@@ -723,14 +723,14 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
             formatted_list = "\n".join(
                 f"`{link} | {fname}`" for link, fname in completed_items
             )
-            final_text = f"processed all links given by user\n\n{formatted_list}"
+            final_text = f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n{formatted_list}"
         else:
-            final_text = "processed all links given by user\n\n(No files succeeded)"
+            final_text = "✅  𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n(No files succeeded)"
 
         if len(final_text) <= 4000:
             await safe_send(bot, chat_id, final_text, parse_mode="Markdown")
         else:
-            await safe_send(bot, chat_id, "processed all links given by user\n")
+            await safe_send(bot, chat_id, "✅  𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n")
             chunk = ""
             for link, fname in completed_items:
                 line = f"`{link} | {fname}`\n"
