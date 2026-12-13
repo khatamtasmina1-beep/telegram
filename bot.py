@@ -768,7 +768,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                     await safe_delete(dl_msg)
                     shutil.rmtree(item_dir, ignore_errors=True)
                     fail_msg = await safe_send(
-                        bot, chat_id, f"done processing {url} | FAILED ({dl_err})"
+                        bot, chat_id, f"✅  𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 : {url} | FAILED ({dl_err})"
                     )
                     if fail_msg:
                         done_messages.append(fail_msg)
