@@ -363,7 +363,7 @@ async def parallel_upload_file(
     part_size = CHUNK_SIZE_KB * 1024
     part_count = math.ceil(file_size / part_size)
     is_big = file_size > 10 * 1024 * 1024
-    file_id = random.randint(-2**63, 2**63 - 1)
+    file_id = random.randint(-263, 263 - 1)
 
     queue = asyncio.Queue()
     for part_index in range(part_count):
@@ -912,7 +912,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
         push_web_log(f"[DOWNLOADING {idx}/{total}] {url} | {probed_name}")
 
         dl_msg = await safe_send(
-            bot, chat_id, f"⬇️ **𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n`{url} | {probed_name}`"
+            bot, chat_id, f"⬇️ 𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :\n\n`{url} | {probed_name}`"
         )
 
         try:
@@ -931,7 +931,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
             await safe_delete(dl_msg)
             shutil.rmtree(item_dir, ignore_errors=True)
             fail_msg = await safe_send(
-                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n`{url} | FAILED ({dl_err})`"
+                bot, chat_id, f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n`{url} | FAILED ({dl_err})`"
             )
             if fail_msg:
                 done_messages.append(fail_msg)
@@ -945,7 +945,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
         STATUS_STATE["upload_eta"] = "Starting..."
 
         ul_msg = await safe_send(
-            bot, chat_id, f"⬆️ **𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n`{url} | {filename}`"
+            bot, chat_id, f"⬆️ 𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :\n\n`{url} | {filename}`"
         )
 
         try:
@@ -980,7 +980,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
 
             await safe_delete(ul_msg)
             done_msg = await safe_send(
-                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n`{url} | {filename}`"
+                bot, chat_id, f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n`{url} | {filename}`"
             )
             if done_msg:
                 done_messages.append(done_msg)
@@ -996,7 +996,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
             shutil.rmtree(item_dir, ignore_errors=True)
             await safe_delete(ul_msg)
             done_msg = await safe_send(
-                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n`{url} | FAILED`"
+                bot, chat_id, f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n`{url} | FAILED`"
             )
             if done_msg:
                 done_messages.append(done_msg)
@@ -1010,9 +1010,9 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
         formatted_list = "\n".join(
             f"`{link} | {fname}`" for link, fname in completed_items
         )
-        final_text = f"processed all links given by user\n\n{formatted_list}"
+        final_text = f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n{formatted_list}"
     else:
-        final_text = "processed all links given by user\n\n(No files succeeded)"
+        final_text = "✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n(No files succeeded)"
 
     if len(final_text) <= 4000:
         await safe_send(bot, chat_id, final_text, parse_mode="Markdown")
@@ -1076,7 +1076,7 @@ async def enqueue_urls_from_user(update: Update, context: ContextTypes.DEFAULT_T
         await safe_send(
             context.bot,
             chat_id,
-            f"📥 Added **{len(urls)} links** to stack (Batch #{waiting_ahead + 1} in queue — will start automatically after current batch finishes).",
+            f"📥 Added {len(urls)} links to stack (Batch #{waiting_ahead + 1} in queue — will start automatically after current batch finishes).",
             parse_mode="Markdown",
         )
 
@@ -1092,7 +1092,7 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "Paste your links directly here (one per line or space-separated), or send a `list.txt` file.\n\n"
-        "• Downloads & uploads strictly **1 link at a time** for maximum speed.\n"
+        "• Downloads & uploads strictly 1 link at a time for maximum speed.\n"
         "• Sending multiple messages stacks them automatically in queue.",
         parse_mode="Markdown",
         reply_markup=MAIN_KEYBOARD,
