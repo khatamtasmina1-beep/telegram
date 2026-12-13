@@ -1,9 +1,9 @@
 import os
 import io
 import re
+import json
 import math
 import time
-import html
 import random
 import shutil
 import asyncio
@@ -82,11 +82,12 @@ ALLOWED_USER_IDS = {
 }
 
 PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None
-PARALLEL_WORKERS = int(os.environ.get("PARALLEL_WORKERS", 4))
+PARALLEL_WORKERS = int(os.environ.get("PARALLEL_WORKERS", 10))
+INFLIGHT_PER_WORKER = 2  # Sends 2 pipelined 512KB chunks per connection to eliminate RTT gaps
 CHUNK_SIZE_KB = 512
-SINGLE_FILE_DELAY = 1.5
+SINGLE_FILE_DELAY = 0.5
 UPLOAD_TIMEOUT = 1800.0
-MAX_PREFETCH_QUEUE = 2
+MAX_PREFETCH_QUEUE = 1  # Keep only 1 downloaded video ahead so downloader doesn't starve uploader CPU/network
 # =================================================
 
 BASE_DIR = (
@@ -128,6 +129,8 @@ URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
 # ================= LIVE WEB STATUS STATE =================
 STATUS_STATE = {
     "status": "Idle — Ready for links",
+    "cryptg": HAS_CRYPTG,
+    "workers": PARALLEL_WORKERS,
     "total": 0,
     "completed": 0,
     "downloading": "None",
@@ -156,48 +159,105 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        dl_pct = STATUS_STATE["download_percent"]
-        ul_pct = STATUS_STATE["upload_percent"]
-        logs_html = "\n".join(
-            html.escape(line) for line in reversed(STATUS_STATE["recent_logs"])
-        ) or "No activity yet. Send links to your Telegram bot to begin."
+        if self.path == "/status":
+            payload = json.dumps({
+                "status": STATUS_STATE["status"],
+                "cryptg": STATUS_STATE["cryptg"],
+                "workers": STATUS_STATE["workers"],
+                "total": STATUS_STATE["total"],
+                "completed": STATUS_STATE["completed"],
+                "downloading": STATUS_STATE["downloading"],
+                "download_percent": round(STATUS_STATE["download_percent"], 1),
+                "download_speed": STATUS_STATE["download_speed"],
+                "download_eta": STATUS_STATE["download_eta"],
+                "uploading": STATUS_STATE["uploading"],
+                "upload_percent": round(STATUS_STATE["upload_percent"], 1),
+                "upload_speed": STATUS_STATE["upload_speed"],
+                "upload_eta": STATUS_STATE["upload_eta"],
+                "recent_logs": list(reversed(STATUS_STATE["recent_logs"])),
+            }).encode("utf-8")
 
-        page = f"""<!DOCTYPE html>
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        page = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="refresh" content="3">
   <title>Telegram Media Pipeline Status</title>
   <style>
-    body {{ background:#0d1117; color:#e6edf3; font-family:Consolas,monospace; padding:24px; margin:0; }}
-    .card {{ background:#161b22; border:1px solid #30363d; border-radius:8px; padding:18px; margin-bottom:16px; }}
-    h2 {{ margin:0 0 12px 0; color:#58a6ff; }}
-    .row {{ margin:6px 0; font-size:14px; }}
-    .label {{ color:#8b949e; display:inline-block; width:165px; }}
-    .bar-bg {{ background:#21262d; border-radius:6px; height:16px; width:100%; overflow:hidden; margin:6px 0 14px 0; }}
-    .bar-dl {{ background:#1f6feb; height:100%; width:{dl_pct:.1f}%; transition:width 0.3s; }}
-    .bar-ul {{ background:#2ea043; height:100%; width:{ul_pct:.1f}%; transition:width 0.3s; }}
-    pre {{ background:#010409; border:1px solid #30363d; padding:14px; border-radius:6px; max-height:380px; overflow-y:auto; font-size:13px; line-height:1.45; }}
+    body { background:#0d1117; color:#e6edf3; font-family:Consolas,monospace; padding:24px; margin:0; }
+    .card { background:#161b22; border:1px solid #30363d; border-radius:8px; padding:18px; margin-bottom:16px; }
+    h2 { margin:0 0 12px 0; color:#58a6ff; }
+    .row { margin:6px 0; font-size:14px; }
+    .label { color:#8b949e; display:inline-block; width:165px; }
+    .bar-bg { background:#21262d; border-radius:6px; height:16px; width:100%; overflow:hidden; margin:6px 0 14px 0; }
+    .bar-dl { background:#1f6feb; height:100%; width:0%; transition:width 0.25s ease; }
+    .bar-ul { background:#2ea043; height:100%; width:0%; transition:width 0.25s ease; }
+    pre { background:#010409; border:1px solid #30363d; padding:14px; border-radius:6px; max-height:420px; overflow-y:auto; font-size:13px; line-height:1.45; white-space:pre-wrap; word-break:break-word; }
+    .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#2ea043; margin-right:8px; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>Telegram Download &rarr; Upload Pipeline (Auto-refreshes every 3s)</h2>
-    <div class="row"><span class="label">State:</span> <b>{html.escape(STATUS_STATE["status"])}</b></div>
-    <div class="row"><span class="label">Batch Progress:</span> {STATUS_STATE["completed"]} / {STATUS_STATE["total"]} links</div>
+    <h2><span class="dot" id="liveDot"></span>Telegram Download &rarr; Upload Pipeline (Live)</h2>
+    <div class="row"><span class="label">State:</span> <b id="stateText">Connecting...</b> &nbsp;|&nbsp; <span id="engineInfo" style="color:#8b949e;"></span></div>
+    <div class="row"><span class="label">Batch Progress:</span> <span id="batchText">0 / 0 links</span></div>
 
-    <div class="row" style="margin-top:12px;"><span class="label">Downloading:</span> {html.escape(STATUS_STATE["downloading"])}</div>
-    <div class="row"><span class="label">Download Speed:</span> {html.escape(STATUS_STATE["download_speed"])} &nbsp;|&nbsp; <b>ETA:</b> {html.escape(STATUS_STATE["download_eta"])} &nbsp;|&nbsp; <b>{dl_pct:.1f}%</b></div>
-    <div class="bar-bg"><div class="bar-dl"></div></div>
+    <div class="row" style="margin-top:12px;"><span class="label">Downloading:</span> <span id="dlName">None</span></div>
+    <div class="row"><span class="label">Download Speed:</span> <span id="dlSpeed">0.00 MB/s</span> &nbsp;|&nbsp; <b>ETA:</b> <span id="dlEta">0.0s</span> &nbsp;|&nbsp; <b id="dlPctText">0.0%</b></div>
+    <div class="bar-bg"><div class="bar-dl" id="dlBar"></div></div>
 
-    <div class="row"><span class="label">Uploading:</span> {html.escape(STATUS_STATE["uploading"])}</div>
-    <div class="row"><span class="label">Upload Speed:</span> {html.escape(STATUS_STATE["upload_speed"])} &nbsp;|&nbsp; <b>ETA:</b> {html.escape(STATUS_STATE["upload_eta"])} &nbsp;|&nbsp; <b>{ul_pct:.1f}%</b></div>
-    <div class="bar-bg"><div class="bar-ul"></div></div>
+    <div class="row"><span class="label">Uploading:</span> <span id="ulName">None</span></div>
+    <div class="row"><span class="label">Upload Speed:</span> <span id="ulSpeed">0.00 MB/s</span> &nbsp;|&nbsp; <b>ETA:</b> <span id="ulEta">0.0s</span> &nbsp;|&nbsp; <b id="ulPctText">0.0%</b></div>
+    <div class="bar-bg"><div class="bar-ul" id="ulBar"></div></div>
   </div>
   <div class="card">
     <h2>Live Logs</h2>
-    <pre>{logs_html}</pre>
+    <pre id="logsBox">Waiting for logs...</pre>
   </div>
+
+  <script>
+    async function pollStatus() {
+      try {
+        const res = await fetch('/status', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+
+        document.getElementById('liveDot').style.background = '#2ea043';
+        document.getElementById('stateText').textContent = data.status;
+        document.getElementById('engineInfo').textContent = 'Workers: ' + data.workers + 'x | cryptg: ' + (data.cryptg ? 'ON' : 'OFF');
+        document.getElementById('batchText').textContent = data.completed + ' / ' + data.total + ' links';
+
+        document.getElementById('dlName').textContent = data.downloading;
+        document.getElementById('dlSpeed').textContent = data.download_speed;
+        document.getElementById('dlEta').textContent = data.download_eta;
+        document.getElementById('dlPctText').textContent = data.download_percent.toFixed(1) + '%';
+        document.getElementById('dlBar').style.width = data.download_percent + '%';
+
+        document.getElementById('ulName').textContent = data.uploading;
+        document.getElementById('ulSpeed').textContent = data.upload_speed;
+        document.getElementById('ulEta').textContent = data.upload_eta;
+        document.getElementById('ulPctText').textContent = data.upload_percent.toFixed(1) + '%';
+        document.getElementById('ulBar').style.width = data.upload_percent + '%';
+
+        const logsBox = document.getElementById('logsBox');
+        logsBox.textContent = data.recent_logs.length
+          ? data.recent_logs.join('\\n')
+          : 'No activity yet. Send links to your Telegram bot to begin.';
+      } catch (e) {
+        document.getElementById('liveDot').style.background = '#f85149';
+      }
+    }
+
+    pollStatus();
+    setInterval(pollStatus, 1000);
+  </script>
 </body>
 </html>"""
         body = page.encode("utf-8")
@@ -219,12 +279,15 @@ def start_web_server():
 # =========================================================
 
 
-# ================= PARALLEL CHUNK UPLOAD ENGINE =================
-class ParallelUploadSender:
+# ================= PERSISTENT HIGH-THROUGHPUT UPLOAD POOL =================
+class PersistentUploadPool:
+    """Reuses authenticated MTProtoSender connections across files and pipelines chunks."""
+
     def __init__(self, client: TelegramClient, connection_count: int = PARALLEL_WORKERS):
         self.client = client
         self.connection_count = connection_count
-        self.senders = []
+        self.senders: list[MTProtoSender] = []
+        self._lock = asyncio.Lock()
 
     async def _create_sender(self) -> MTProtoSender:
         dc_id = self.client.session.dc_id
@@ -245,18 +308,34 @@ class ParallelUploadSender:
             await sender.send(ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes))
         return sender
 
-    async def init_senders(self):
-        self.senders = await asyncio.gather(
-            *(self._create_sender() for _ in range(self.connection_count))
-        )
+    async def ensure_ready(self):
+        async with self._lock:
+            alive = [s for s in self.senders if s.is_connected()]
+            missing = self.connection_count - len(alive)
+            if missing > 0:
+                new_senders = await asyncio.gather(
+                    *(self._create_sender() for _ in range(missing)),
+                    return_exceptions=True,
+                )
+                for s in new_senders:
+                    if isinstance(s, MTProtoSender):
+                        alive.append(s)
+            self.senders = alive
+            if not self.senders:
+                raise ConnectionError("Could not initialize any MTProto upload senders")
+            return self.senders
 
-    async def cleanup(self):
-        for sender in self.senders:
-            try:
-                await sender.disconnect()
-            except Exception:
-                pass
-        self.senders.clear()
+    async def reset(self):
+        async with self._lock:
+            for s in self.senders:
+                try:
+                    await s.disconnect()
+                except Exception:
+                    pass
+            self.senders.clear()
+
+
+upload_pool = PersistentUploadPool(telethon_client, connection_count=PARALLEL_WORKERS)
 
 
 async def parallel_upload_file(
@@ -268,83 +347,100 @@ async def parallel_upload_file(
     file_size = os.path.getsize(file_path)
     file_name = os.path.basename(file_path)
 
-    if file_size < 10 * 1024 * 1024 or workers <= 1:
+    if file_size < 5 * 1024 * 1024 or workers <= 1:
         return await client.upload_file(
             file_path,
             part_size_kb=CHUNK_SIZE_KB,
             progress_callback=progress_callback,
         )
 
+    senders = await upload_pool.ensure_ready()
     part_size = CHUNK_SIZE_KB * 1024
     part_count = math.ceil(file_size / part_size)
     is_big = file_size > 10 * 1024 * 1024
     file_id = random.randint(-2**63, 2**63 - 1)
-
-    pool = ParallelUploadSender(client, connection_count=workers)
-    await pool.init_senders()
 
     queue = asyncio.Queue()
     for part_index in range(part_count):
         queue.put_nowait(part_index)
 
     uploaded_bytes = 0
-    progress_lock = asyncio.Lock()
-    file_lock = asyncio.Lock()
+    fd = os.open(file_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
     try:
-        with open(file_path, "rb") as f:
-            async def worker(sender: MTProtoSender):
-                nonlocal uploaded_bytes
-                while True:
+        async def send_single_chunk(sender: MTProtoSender, part_index: int):
+            nonlocal uploaded_bytes
+            offset = part_index * part_size
+            # os.pread is lock-free on Linux (Render) and falls back cleanly on Windows
+            if hasattr(os, "pread"):
+                chunk = os.pread(fd, part_size, offset)
+            else:
+                os.lseek(fd, offset, os.SEEK_SET)
+                chunk = os.read(fd, part_size)
+
+            if is_big:
+                request = SaveBigFilePartRequest(
+                    file_id=file_id,
+                    file_part=part_index,
+                    file_total_parts=part_count,
+                    bytes=chunk,
+                )
+            else:
+                request = SaveFilePartRequest(
+                    file_id=file_id,
+                    file_part=part_index,
+                    bytes=chunk,
+                )
+
+            for attempt in range(5):
+                try:
+                    await sender.send(request)
+                    break
+                except FloodWaitError as fw:
+                    await asyncio.sleep(fw.seconds + 3)
+                except Exception:
+                    if attempt == 4:
+                        raise
+                    if not sender.is_connected():
+                        await sender.connect(sender._connection)
+                    await asyncio.sleep(1.0 * (attempt + 1))
+
+            uploaded_bytes += len(chunk)
+            if progress_callback:
+                progress_callback(min(uploaded_bytes, file_size), file_size)
+
+        async def worker(sender: MTProtoSender):
+            # Pipeline INFLIGHT_PER_WORKER requests per socket so RTT latency never stalls throughput
+            pending = set()
+            while True:
+                while len(pending) < INFLIGHT_PER_WORKER:
                     try:
                         part_index = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         break
+                    task = asyncio.create_task(send_single_chunk(sender, part_index))
+                    pending.add(task)
 
-                    offset = part_index * part_size
-                    async with file_lock:
-                        f.seek(offset)
-                        chunk = f.read(part_size)
+                if not pending:
+                    break
 
-                    if is_big:
-                        request = SaveBigFilePartRequest(
-                            file_id=file_id,
-                            file_part=part_index,
-                            file_total_parts=part_count,
-                            bytes=chunk,
-                        )
-                    else:
-                        request = SaveFilePartRequest(
-                            file_id=file_id,
-                            file_part=part_index,
-                            bytes=chunk,
-                        )
-
-                    for attempt in range(5):
-                        try:
-                            await sender.send(request)
-                            break
-                        except FloodWaitError as fw:
-                            await asyncio.sleep(fw.seconds + 3)
-                        except Exception:
-                            if attempt == 4:
-                                raise
-                            await asyncio.sleep(1.5 * (attempt + 1))
-
-                    async with progress_lock:
-                        uploaded_bytes += len(chunk)
-                        if progress_callback:
-                            progress_callback(min(uploaded_bytes, file_size), file_size)
-
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    await task
                     queue.task_done()
 
-            await asyncio.gather(*(worker(sender) for sender in pool.senders))
+        await asyncio.gather(*(worker(sender) for sender in senders))
 
         if is_big:
             return InputFileBig(id=file_id, parts=part_count, name=file_name)
         return InputFile(id=file_id, parts=part_count, name=file_name, md5_checksum="")
+    except Exception:
+        await upload_pool.reset()
+        raise
     finally:
-        await pool.cleanup()
+        os.close(fd)
 # ================================================================
 
 
@@ -445,7 +541,7 @@ def _download_single_url_sync(url: str, item_dir: str, label: str):
                 cur_mb = downloaded / (1024 * 1024)
                 tot_mb = total / (1024 * 1024) if total > 0 else 0.0
                 line = (
-                    f"[DOWNLOADING 12x] {label} | {pct:.1f}% "
+                    f"[DOWNLOADING 6x] {label} | {pct:.1f}% "
                     f"({cur_mb:.1f}/{tot_mb:.1f} MB) | Speed: {speed_mbps:.2f} MB/s | ETA: {eta:.1f}s"
                 )
                 logger.info(line)
@@ -462,8 +558,9 @@ def _download_single_url_sync(url: str, item_dir: str, label: str):
         "outtmpl": os.path.join(item_dir, "%(title).120s.%(ext)s"),
         "windowsfilenames": True,
         "impersonate": ImpersonateTarget("chrome"),
-        "concurrent_fragment_downloads": 12,
-        "buffersize": 1024 * 64,
+        # Balanced at 6 threads so yt-dlp + ffmpeg don't starve the uploader's CPU/socket budget
+        "concurrent_fragment_downloads": 6,
+        "buffersize": 1024 * 128,
         "continuedl": True,
         "nooverwrites": False,
         "retries": 15,
@@ -789,7 +886,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
         STATUS_STATE["status"] = "Running"
         STATUS_STATE["total"] = total
         STATUS_STATE["completed"] = 0
-        push_web_log(f"Started batch of {total} links")
+        push_web_log(f"Started batch of {total} links (cryptg={HAS_CRYPTG}, workers={PARALLEL_WORKERS})")
 
         await safe_send(bot, chat_id, f"{total} links found")
 
@@ -809,7 +906,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                 push_web_log(f"[DOWNLOADING {idx}/{total}] {url} | {probed_name}")
 
                 dl_msg = await safe_send(
-                    bot, chat_id, f"⬇️ **𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 : \n\n** {url} | {probed_name}"
+                    bot, chat_id, f"⬇️ **𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n{url} | {probed_name}"
                 )
 
                 try:
@@ -827,7 +924,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                     await safe_delete(dl_msg)
                     shutil.rmtree(item_dir, ignore_errors=True)
                     fail_msg = await safe_send(
-                        bot, chat_id, f"✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n {url} | FAILED ({dl_err})"
+                        bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | FAILED ({dl_err})"
                     )
                     if fail_msg:
                         done_messages.append(fail_msg)
@@ -851,7 +948,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                 STATUS_STATE["upload_eta"] = "Starting..."
 
                 ul_msg = await safe_send(
-                    bot, chat_id, f"⬆️ **𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 : \n\n {url} | {filename}"
+                    bot, chat_id, f"⬆️ **𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n{url} | {filename}"
                 )
 
                 try:
@@ -885,7 +982,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
 
                     await safe_delete(ul_msg)
                     done_msg = await safe_send(
-                        bot, chat_id, f"✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n {url} | {filename}"
+                        bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | {filename}"
                     )
                     if done_msg:
                         done_messages.append(done_msg)
@@ -900,7 +997,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                     shutil.rmtree(item_dir, ignore_errors=True)
                     await safe_delete(ul_msg)
                     done_msg = await safe_send(
-                        bot, chat_id, f"✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n {url} | FAILED"
+                        bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | FAILED"
                     )
                     if done_msg:
                         done_messages.append(done_msg)
@@ -921,9 +1018,9 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
             formatted_list = "\n".join(
                 f"`{link} | {fname}`" for link, fname in completed_items
             )
-            final_text = f"✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{formatted_list}"
+            final_text = f"processed all links given by user\n\n{formatted_list}"
         else:
-            final_text = "✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n(No files succeeded)"
+            final_text = "processed all links given by user\n\n(No files succeeded)"
 
         if len(final_text) <= 4000:
             await safe_send(bot, chat_id, final_text, parse_mode="Markdown")
@@ -1032,12 +1129,17 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
 
 async def post_init(application):
     await resolve_channels()
-    msg = f"Connected to Telegram & resolved {MAIN_CHANNEL} + {len(forward_entities)} forward channels!"
+    await upload_pool.ensure_ready()
+    msg = (
+        f"Connected to Telegram ({MAIN_CHANNEL} + {len(forward_entities)} channels) | "
+        f"Workers: {PARALLEL_WORKERS}x | cryptg: {HAS_CRYPTG}"
+    )
     logger.info(msg)
     push_web_log(msg)
 
 
 async def post_shutdown(application):
+    await upload_pool.reset()
     if telethon_client.is_connected():
         await telethon_client.disconnect()
 
