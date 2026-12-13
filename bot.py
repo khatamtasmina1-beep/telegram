@@ -131,6 +131,9 @@ STATUS_STATE = {
     "total": 0,
     "completed": 0,
     "downloading": "None",
+    "download_percent": 0.0,
+    "download_speed": "0.00 MB/s",
+    "download_eta": "0.0s",
     "uploading": "None",
     "upload_percent": 0.0,
     "upload_speed": "0.00 MB/s",
@@ -142,13 +145,19 @@ STATUS_STATE = {
 def push_web_log(msg: str):
     timestamp = time.strftime("%H:%M:%S")
     STATUS_STATE["recent_logs"].append(f"[{timestamp}] {msg}")
-    if len(STATUS_STATE["recent_logs"]) > 40:
-        STATUS_STATE["recent_logs"] = STATUS_STATE["recent_logs"][-40:]
+    if len(STATUS_STATE["recent_logs"]) > 50:
+        STATUS_STATE["recent_logs"] = STATUS_STATE["recent_logs"][-50:]
 
 
 class StatusPageHandler(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+
     def do_GET(self):
-        pct = STATUS_STATE["upload_percent"]
+        dl_pct = STATUS_STATE["download_percent"]
+        ul_pct = STATUS_STATE["upload_percent"]
         logs_html = "\n".join(
             html.escape(line) for line in reversed(STATUS_STATE["recent_logs"])
         ) or "No activity yet. Send links to your Telegram bot to begin."
@@ -164,9 +173,10 @@ class StatusPageHandler(BaseHTTPRequestHandler):
     .card {{ background:#161b22; border:1px solid #30363d; border-radius:8px; padding:18px; margin-bottom:16px; }}
     h2 {{ margin:0 0 12px 0; color:#58a6ff; }}
     .row {{ margin:6px 0; font-size:14px; }}
-    .label {{ color:#8b949e; display:inline-block; width:150px; }}
-    .bar-bg {{ background:#21262d; border-radius:6px; height:18px; width:100%; overflow:hidden; margin-top:8px; }}
-    .bar-fill {{ background:#2ea043; height:100%; width:{pct:.1f}%; transition:width 0.3s; }}
+    .label {{ color:#8b949e; display:inline-block; width:165px; }}
+    .bar-bg {{ background:#21262d; border-radius:6px; height:16px; width:100%; overflow:hidden; margin:6px 0 14px 0; }}
+    .bar-dl {{ background:#1f6feb; height:100%; width:{dl_pct:.1f}%; transition:width 0.3s; }}
+    .bar-ul {{ background:#2ea043; height:100%; width:{ul_pct:.1f}%; transition:width 0.3s; }}
     pre {{ background:#010409; border:1px solid #30363d; padding:14px; border-radius:6px; max-height:380px; overflow-y:auto; font-size:13px; line-height:1.45; }}
   </style>
 </head>
@@ -175,10 +185,14 @@ class StatusPageHandler(BaseHTTPRequestHandler):
     <h2>Telegram Download &rarr; Upload Pipeline (Auto-refreshes every 3s)</h2>
     <div class="row"><span class="label">State:</span> <b>{html.escape(STATUS_STATE["status"])}</b></div>
     <div class="row"><span class="label">Batch Progress:</span> {STATUS_STATE["completed"]} / {STATUS_STATE["total"]} links</div>
-    <div class="row"><span class="label">Downloading:</span> {html.escape(STATUS_STATE["downloading"])}</div>
+
+    <div class="row" style="margin-top:12px;"><span class="label">Downloading:</span> {html.escape(STATUS_STATE["downloading"])}</div>
+    <div class="row"><span class="label">Download Speed:</span> {html.escape(STATUS_STATE["download_speed"])} &nbsp;|&nbsp; <b>ETA:</b> {html.escape(STATUS_STATE["download_eta"])} &nbsp;|&nbsp; <b>{dl_pct:.1f}%</b></div>
+    <div class="bar-bg"><div class="bar-dl"></div></div>
+
     <div class="row"><span class="label">Uploading:</span> {html.escape(STATUS_STATE["uploading"])}</div>
-    <div class="row"><span class="label">Upload Speed:</span> {html.escape(STATUS_STATE["upload_speed"])} &nbsp;|&nbsp; <b>ETA:</b> {html.escape(STATUS_STATE["upload_eta"])} &nbsp;|&nbsp; <b>{pct:.1f}%</b></div>
-    <div class="bar-bg"><div class="bar-fill"></div></div>
+    <div class="row"><span class="label">Upload Speed:</span> {html.escape(STATUS_STATE["upload_speed"])} &nbsp;|&nbsp; <b>ETA:</b> {html.escape(STATUS_STATE["upload_eta"])} &nbsp;|&nbsp; <b>{ul_pct:.1f}%</b></div>
+    <div class="bar-bg"><div class="bar-ul"></div></div>
   </div>
   <div class="card">
     <h2>Live Logs</h2>
@@ -372,7 +386,7 @@ async def safe_delete(msg):
 # ================================================================
 
 
-# ================= YT-DLP DOWNLOADER =================
+# ================= YT-DLP DOWNLOADER WITH LIVE PROGRESS =================
 def _probe_filename_sync(url: str) -> str:
     ydl_opts = {
         "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best[height<=720]/best",
@@ -400,8 +414,48 @@ def _probe_filename_sync(url: str) -> str:
     return "video.mp4"
 
 
-def _download_single_url_sync(url: str, item_dir: str):
+def _download_single_url_sync(url: str, item_dir: str, label: str):
     os.makedirs(item_dir, exist_ok=True)
+    last_log_time = 0.0
+
+    def dl_progress_hook(d: dict):
+        nonlocal last_log_time
+        status = d.get("status")
+        if status == "downloading":
+            downloaded = d.get("downloaded_bytes") or 0
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            speed = d.get("speed") or 0.0
+            eta = d.get("eta") or 0.0
+
+            if total > 0:
+                pct = min(100.0, (downloaded / total) * 100.0)
+            else:
+                frag_idx = d.get("fragment_index") or 0
+                frag_cnt = d.get("fragment_count") or 0
+                pct = min(100.0, (frag_idx / frag_cnt) * 100.0) if frag_cnt > 0 else 0.0
+
+            speed_mbps = speed / (1024 * 1024) if speed else 0.0
+            STATUS_STATE["download_percent"] = pct
+            STATUS_STATE["download_speed"] = f"{speed_mbps:.2f} MB/s"
+            STATUS_STATE["download_eta"] = f"{eta:.1f}s"
+
+            now = time.time()
+            if now - last_log_time >= 5.0:
+                last_log_time = now
+                cur_mb = downloaded / (1024 * 1024)
+                tot_mb = total / (1024 * 1024) if total > 0 else 0.0
+                line = (
+                    f"[DOWNLOADING 12x] {label} | {pct:.1f}% "
+                    f"({cur_mb:.1f}/{tot_mb:.1f} MB) | Speed: {speed_mbps:.2f} MB/s | ETA: {eta:.1f}s"
+                )
+                logger.info(line)
+                push_web_log(line)
+
+        elif status == "finished":
+            STATUS_STATE["download_percent"] = 100.0
+            STATUS_STATE["download_eta"] = "Merging..."
+            push_web_log(f"[DOWNLOAD MERGING] {label}")
+
     ydl_opts = {
         "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best[height<=720]/best",
         "merge_output_format": "mp4",
@@ -416,6 +470,7 @@ def _download_single_url_sync(url: str, item_dir: str):
         "fragment_retries": 15,
         "socket_timeout": 20,
         "ignoreerrors": False,
+        "progress_hooks": [dl_progress_hook],
         "quiet": True,
         "no_warnings": True,
     }
@@ -748,16 +803,20 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                 probed_name = await asyncio.to_thread(_probe_filename_sync, url)
 
                 STATUS_STATE["downloading"] = f"[{idx}/{total}] {probed_name}"
+                STATUS_STATE["download_percent"] = 0.0
+                STATUS_STATE["download_speed"] = "0.00 MB/s"
+                STATUS_STATE["download_eta"] = "Starting..."
                 push_web_log(f"[DOWNLOADING {idx}/{total}] {url} | {probed_name}")
 
                 dl_msg = await safe_send(
-                    bot, chat_id, f"downloading {url} | {probed_name}"
+                    bot, chat_id, f"⬇️ **𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 : \n\n** {url} | {probed_name}"
                 )
 
                 try:
                     file_path, filename = await asyncio.to_thread(
-                        _download_single_url_sync, url, item_dir
+                        _download_single_url_sync, url, item_dir, probed_name
                     )
+                    STATUS_STATE["download_percent"] = 100.0
                     push_web_log(f"[DOWNLOAD DONE {idx}/{total}] {filename}")
                     await safe_delete(dl_msg)
                     await upload_queue.put((url, file_path, filename, item_dir))
@@ -768,12 +827,14 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                     await safe_delete(dl_msg)
                     shutil.rmtree(item_dir, ignore_errors=True)
                     fail_msg = await safe_send(
-                        bot, chat_id, f"✅  𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 : {url} | FAILED ({dl_err})"
+                        bot, chat_id, f"✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n {url} | FAILED ({dl_err})"
                     )
                     if fail_msg:
                         done_messages.append(fail_msg)
 
             STATUS_STATE["downloading"] = "All downloads finished"
+            STATUS_STATE["download_speed"] = "0.00 MB/s"
+            STATUS_STATE["download_eta"] = "Done"
             await upload_queue.put(None)
 
         async def uploader_worker():
@@ -786,9 +847,11 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                 url, file_path, filename, item_dir = job
                 STATUS_STATE["uploading"] = filename
                 STATUS_STATE["upload_percent"] = 0.0
+                STATUS_STATE["upload_speed"] = "0.00 MB/s"
+                STATUS_STATE["upload_eta"] = "Starting..."
 
                 ul_msg = await safe_send(
-                    bot, chat_id, f"uploading {url} | {filename}"
+                    bot, chat_id, f"⬆️ **𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 : \n\n {url} | {filename}"
                 )
 
                 try:
@@ -822,7 +885,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
 
                     await safe_delete(ul_msg)
                     done_msg = await safe_send(
-                        bot, chat_id, f"done processing {url} | {filename}"
+                        bot, chat_id, f"✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n {url} | {filename}"
                     )
                     if done_msg:
                         done_messages.append(done_msg)
@@ -837,7 +900,7 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
                     shutil.rmtree(item_dir, ignore_errors=True)
                     await safe_delete(ul_msg)
                     done_msg = await safe_send(
-                        bot, chat_id, f"done processing {url} | FAILED"
+                        bot, chat_id, f"✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n {url} | FAILED"
                     )
                     if done_msg:
                         done_messages.append(done_msg)
@@ -846,6 +909,8 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
 
             STATUS_STATE["uploading"] = "None"
             STATUS_STATE["upload_percent"] = 100.0
+            STATUS_STATE["upload_speed"] = "0.00 MB/s"
+            STATUS_STATE["upload_eta"] = "Done"
 
         await asyncio.gather(downloader_worker(), uploader_worker())
 
@@ -856,9 +921,9 @@ async def run_pipeline(bot, chat_id: int, urls: list[str]):
             formatted_list = "\n".join(
                 f"`{link} | {fname}`" for link, fname in completed_items
             )
-            final_text = f"processed all links given by user\n\n{formatted_list}"
+            final_text = f"✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{formatted_list}"
         else:
-            final_text = "processed all links given by user\n\n(No files succeeded)"
+            final_text = "✅ ** 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n(No files succeeded)"
 
         if len(final_text) <= 4000:
             await safe_send(bot, chat_id, final_text, parse_mode="Markdown")
@@ -978,7 +1043,6 @@ async def post_shutdown(application):
 
 
 def main():
-    # Start background HTTP server on Render's $PORT first so port check succeeds immediately
     threading.Thread(target=start_web_server, daemon=True).start()
 
     app = (
