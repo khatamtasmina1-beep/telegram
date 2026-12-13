@@ -912,7 +912,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
         push_web_log(f"[DOWNLOADING {idx}/{total}] {url} | {probed_name}")
 
         dl_msg = await safe_send(
-            bot, chat_id, f"⬇️ **𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n{url} | {probed_name}"
+            bot, chat_id, f"⬇️ **𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n`{url} | {probed_name}`"
         )
 
         try:
@@ -931,7 +931,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
             await safe_delete(dl_msg)
             shutil.rmtree(item_dir, ignore_errors=True)
             fail_msg = await safe_send(
-                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | FAILED ({dl_err})"
+                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n`{url} | FAILED ({dl_err})`"
             )
             if fail_msg:
                 done_messages.append(fail_msg)
@@ -945,7 +945,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
         STATUS_STATE["upload_eta"] = "Starting..."
 
         ul_msg = await safe_send(
-            bot, chat_id, f"⬆️ **𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n{url} | {filename}"
+            bot, chat_id, f"⬆️ **𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n`{url} | {filename}`"
         )
 
         try:
@@ -980,7 +980,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
 
             await safe_delete(ul_msg)
             done_msg = await safe_send(
-                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | {filename}"
+                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n`{url} | {filename}`"
             )
             if done_msg:
                 done_messages.append(done_msg)
@@ -996,7 +996,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
             shutil.rmtree(item_dir, ignore_errors=True)
             await safe_delete(ul_msg)
             done_msg = await safe_send(
-                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | FAILED"
+                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n`{url} | FAILED`"
             )
             if done_msg:
                 done_messages.append(done_msg)
