@@ -83,11 +83,10 @@ ALLOWED_USER_IDS = {
 
 PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None
 PARALLEL_WORKERS = int(os.environ.get("PARALLEL_WORKERS", 10))
-INFLIGHT_PER_WORKER = 2  # Sends 2 pipelined 512KB chunks per connection to eliminate RTT gaps
+INFLIGHT_PER_WORKER = 2
 CHUNK_SIZE_KB = 512
 SINGLE_FILE_DELAY = 0.5
 UPLOAD_TIMEOUT = 1800.0
-MAX_PREFETCH_QUEUE = 1  # Keep only 1 downloaded video ahead so downloader doesn't starve uploader CPU/network
 # =================================================
 
 BASE_DIR = (
@@ -123,14 +122,19 @@ telethon_client = TelegramClient(
 main_entity = None
 forward_entities = {}
 cpu_semaphore = asyncio.Semaphore(2)
-is_running = False
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
+
+# Global sequential queue for incoming user messages (batches)
+BATCH_QUEUE: asyncio.Queue = None
+worker_task: asyncio.Task = None
+is_worker_busy = False
 
 # ================= LIVE WEB STATUS STATE =================
 STATUS_STATE = {
     "status": "Idle — Ready for links",
     "cryptg": HAS_CRYPTG,
     "workers": PARALLEL_WORKERS,
+    "queued_batches": 0,
     "total": 0,
     "completed": 0,
     "downloading": "None",
@@ -160,10 +164,12 @@ class StatusPageHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/status":
+            q_size = BATCH_QUEUE.qsize() if BATCH_QUEUE is not None else 0
             payload = json.dumps({
                 "status": STATUS_STATE["status"],
                 "cryptg": STATUS_STATE["cryptg"],
                 "workers": STATUS_STATE["workers"],
+                "queued_batches": q_size,
                 "total": STATUS_STATE["total"],
                 "completed": STATUS_STATE["completed"],
                 "downloading": STATUS_STATE["downloading"],
@@ -189,7 +195,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Telegram Media Pipeline Status</title>
+  <title>Telegram Media Sequential Queue Status</title>
   <style>
     body { background:#0d1117; color:#e6edf3; font-family:Consolas,monospace; padding:24px; margin:0; }
     .card { background:#161b22; border:1px solid #30363d; border-radius:8px; padding:18px; margin-bottom:16px; }
@@ -205,9 +211,9 @@ class StatusPageHandler(BaseHTTPRequestHandler):
 </head>
 <body>
   <div class="card">
-    <h2><span class="dot" id="liveDot"></span>Telegram Download &rarr; Upload Pipeline (Live)</h2>
+    <h2><span class="dot" id="liveDot"></span>Telegram Sequential Queue (1-by-1 Live)</h2>
     <div class="row"><span class="label">State:</span> <b id="stateText">Connecting...</b> &nbsp;|&nbsp; <span id="engineInfo" style="color:#8b949e;"></span></div>
-    <div class="row"><span class="label">Batch Progress:</span> <span id="batchText">0 / 0 links</span></div>
+    <div class="row"><span class="label">Current Batch:</span> <span id="batchText">0 / 0 links</span> &nbsp;|&nbsp; <b>Waiting Batches in Stack:</b> <span id="queuedText">0</span></div>
 
     <div class="row" style="margin-top:12px;"><span class="label">Downloading:</span> <span id="dlName">None</span></div>
     <div class="row"><span class="label">Download Speed:</span> <span id="dlSpeed">0.00 MB/s</span> &nbsp;|&nbsp; <b>ETA:</b> <span id="dlEta">0.0s</span> &nbsp;|&nbsp; <b id="dlPctText">0.0%</b></div>
@@ -233,6 +239,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         document.getElementById('stateText').textContent = data.status;
         document.getElementById('engineInfo').textContent = 'Workers: ' + data.workers + 'x | cryptg: ' + (data.cryptg ? 'ON' : 'OFF');
         document.getElementById('batchText').textContent = data.completed + ' / ' + data.total + ' links';
+        document.getElementById('queuedText').textContent = data.queued_batches;
 
         document.getElementById('dlName').textContent = data.downloading;
         document.getElementById('dlSpeed').textContent = data.download_speed;
@@ -281,8 +288,6 @@ def start_web_server():
 
 # ================= PERSISTENT HIGH-THROUGHPUT UPLOAD POOL =================
 class PersistentUploadPool:
-    """Reuses authenticated MTProtoSender connections across files and pipelines chunks."""
-
     def __init__(self, client: TelegramClient, connection_count: int = PARALLEL_WORKERS):
         self.client = client
         self.connection_count = connection_count
@@ -371,7 +376,6 @@ async def parallel_upload_file(
         async def send_single_chunk(sender: MTProtoSender, part_index: int):
             nonlocal uploaded_bytes
             offset = part_index * part_size
-            # os.pread is lock-free on Linux (Render) and falls back cleanly on Windows
             if hasattr(os, "pread"):
                 chunk = os.pread(fd, part_size, offset)
             else:
@@ -410,7 +414,6 @@ async def parallel_upload_file(
                 progress_callback(min(uploaded_bytes, file_size), file_size)
 
         async def worker(sender: MTProtoSender):
-            # Pipeline INFLIGHT_PER_WORKER requests per socket so RTT latency never stalls throughput
             pending = set()
             while True:
                 while len(pending) < INFLIGHT_PER_WORKER:
@@ -482,7 +485,7 @@ async def safe_delete(msg):
 # ================================================================
 
 
-# ================= YT-DLP DOWNLOADER WITH LIVE PROGRESS =================
+# ================= YT-DLP DOWNLOADER (FULL BANDWIDTH SINGLE-STEP) =================
 def _probe_filename_sync(url: str) -> str:
     ydl_opts = {
         "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best[height<=720]/best",
@@ -541,7 +544,7 @@ def _download_single_url_sync(url: str, item_dir: str, label: str):
                 cur_mb = downloaded / (1024 * 1024)
                 tot_mb = total / (1024 * 1024) if total > 0 else 0.0
                 line = (
-                    f"[DOWNLOADING 6x] {label} | {pct:.1f}% "
+                    f"[DOWNLOADING 12x] {label} | {pct:.1f}% "
                     f"({cur_mb:.1f}/{tot_mb:.1f} MB) | Speed: {speed_mbps:.2f} MB/s | ETA: {eta:.1f}s"
                 )
                 logger.info(line)
@@ -558,8 +561,8 @@ def _download_single_url_sync(url: str, item_dir: str, label: str):
         "outtmpl": os.path.join(item_dir, "%(title).120s.%(ext)s"),
         "windowsfilenames": True,
         "impersonate": ImpersonateTarget("chrome"),
-        # Balanced at 6 threads so yt-dlp + ffmpeg don't starve the uploader's CPU/socket budget
-        "concurrent_fragment_downloads": 6,
+        # Full 12-thread fragment download since uploader is idle during download step
+        "concurrent_fragment_downloads": 12,
         "buffersize": 1024 * 128,
         "continuedl": True,
         "nooverwrites": False,
@@ -876,176 +879,181 @@ async def upload_and_wrap_media(file_path: str):
 # ================================================================
 
 
-# ================= SIMULTANEOUS DOWNLOAD + UPLOAD PIPELINE =================
-async def run_pipeline(bot, chat_id: int, urls: list[str]):
-    global is_running
-    try:
-        await resolve_channels()
+# ================= STRICT 1-BY-1 SEQUENTIAL BATCH PROCESSOR =================
+async def process_single_batch(bot, chat_id: int, urls: list[str]):
+    """Processes every link in a batch strictly one-by-one: Download -> Upload -> Copy -> Delete -> Next."""
+    await resolve_channels()
 
-        total = len(urls)
-        STATUS_STATE["status"] = "Running"
-        STATUS_STATE["total"] = total
-        STATUS_STATE["completed"] = 0
-        push_web_log(f"Started batch of {total} links (cryptg={HAS_CRYPTG}, workers={PARALLEL_WORKERS})")
+    total = len(urls)
+    STATUS_STATE["status"] = "Running (Sequential 1-by-1)"
+    STATUS_STATE["total"] = total
+    STATUS_STATE["completed"] = 0
+    push_web_log(f"Started sequential batch of {total} links (cryptg={HAS_CRYPTG}, workers={PARALLEL_WORKERS})")
 
-        await safe_send(bot, chat_id, f"{total} links found")
+    await safe_send(bot, chat_id, f"{total} links found")
 
-        upload_queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_PREFETCH_QUEUE)
-        done_messages = []
-        completed_items = []
+    done_messages = []
+    completed_items = []
 
-        async def downloader_worker():
-            for idx, url in enumerate(urls, start=1):
-                item_dir = os.path.join(DOWNLOAD_DIR, f"item_{int(time.time())}_{idx}")
-                probed_name = await asyncio.to_thread(_probe_filename_sync, url)
+    for idx, url in enumerate(urls, start=1):
+        item_dir = os.path.join(DOWNLOAD_DIR, f"item_{int(time.time())}_{idx}")
+        probed_name = await asyncio.to_thread(_probe_filename_sync, url)
 
-                STATUS_STATE["downloading"] = f"[{idx}/{total}] {probed_name}"
-                STATUS_STATE["download_percent"] = 0.0
-                STATUS_STATE["download_speed"] = "0.00 MB/s"
-                STATUS_STATE["download_eta"] = "Starting..."
-                push_web_log(f"[DOWNLOADING {idx}/{total}] {url} | {probed_name}")
+        # ---- STEP 1: DOWNLOAD CURRENT LINK ----
+        STATUS_STATE["downloading"] = f"[{idx}/{total}] {probed_name}"
+        STATUS_STATE["download_percent"] = 0.0
+        STATUS_STATE["download_speed"] = "0.00 MB/s"
+        STATUS_STATE["download_eta"] = "Starting..."
+        STATUS_STATE["uploading"] = "Waiting for download..."
+        STATUS_STATE["upload_percent"] = 0.0
+        STATUS_STATE["upload_speed"] = "0.00 MB/s"
+        STATUS_STATE["upload_eta"] = "Waiting..."
 
-                dl_msg = await safe_send(
-                    bot, chat_id, f"⬇️ **𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n{url} | {probed_name}"
-                )
+        push_web_log(f"[DOWNLOADING {idx}/{total}] {url} | {probed_name}")
 
-                try:
-                    file_path, filename = await asyncio.to_thread(
-                        _download_single_url_sync, url, item_dir, probed_name
-                    )
-                    STATUS_STATE["download_percent"] = 100.0
-                    push_web_log(f"[DOWNLOAD DONE {idx}/{total}] {filename}")
-                    await safe_delete(dl_msg)
-                    await upload_queue.put((url, file_path, filename, item_dir))
+        dl_msg = await safe_send(
+            bot, chat_id, f"⬇️ **𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n{url} | {probed_name}"
+        )
 
-                except Exception as dl_err:
-                    logger.error(f"Download failed for {url}: {dl_err}")
-                    push_web_log(f"[DOWNLOAD FAILED] {url}: {dl_err}")
-                    await safe_delete(dl_msg)
-                    shutil.rmtree(item_dir, ignore_errors=True)
-                    fail_msg = await safe_send(
-                        bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | FAILED ({dl_err})"
-                    )
-                    if fail_msg:
-                        done_messages.append(fail_msg)
-
-            STATUS_STATE["downloading"] = "All downloads finished"
+        try:
+            file_path, filename = await asyncio.to_thread(
+                _download_single_url_sync, url, item_dir, probed_name
+            )
+            STATUS_STATE["download_percent"] = 100.0
             STATUS_STATE["download_speed"] = "0.00 MB/s"
             STATUS_STATE["download_eta"] = "Done"
-            await upload_queue.put(None)
+            push_web_log(f"[DOWNLOAD DONE {idx}/{total}] {filename}")
+            await safe_delete(dl_msg)
 
-        async def uploader_worker():
-            while True:
-                job = await upload_queue.get()
-                if job is None:
-                    upload_queue.task_done()
-                    break
-
-                url, file_path, filename, item_dir = job
-                STATUS_STATE["uploading"] = filename
-                STATUS_STATE["upload_percent"] = 0.0
-                STATUS_STATE["upload_speed"] = "0.00 MB/s"
-                STATUS_STATE["upload_eta"] = "Starting..."
-
-                ul_msg = await safe_send(
-                    bot, chat_id, f"⬆️ **𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n{url} | {filename}"
-                )
-
-                try:
-                    media = await upload_and_wrap_media(file_path)
-                    if media is not None:
-                        for attempt in range(3):
-                            try:
-                                uploaded_msg = await asyncio.wait_for(
-                                    telethon_client.send_file(
-                                        main_entity,
-                                        media,
-                                        force_document=False,
-                                        supports_streaming=True,
-                                    ),
-                                    timeout=60.0,
-                                )
-                                await forward_to_channels(uploaded_msg)
-                                completed_items.append((url, filename))
-                                STATUS_STATE["completed"] += 1
-                                break
-                            except FloodWaitError as fw:
-                                await asyncio.sleep(fw.seconds + 5)
-                            except (asyncio.TimeoutError, TimeoutError):
-                                if attempt == 2:
-                                    raise
-                                await asyncio.sleep(3)
-
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-                    shutil.rmtree(item_dir, ignore_errors=True)
-
-                    await safe_delete(ul_msg)
-                    done_msg = await safe_send(
-                        bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | {filename}"
-                    )
-                    if done_msg:
-                        done_messages.append(done_msg)
-
-                    await asyncio.sleep(SINGLE_FILE_DELAY)
-
-                except Exception as ul_err:
-                    logger.error(f"Upload failed for {filename}: {ul_err}")
-                    push_web_log(f"[UPLOAD FAILED] {filename}: {ul_err}")
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-                    shutil.rmtree(item_dir, ignore_errors=True)
-                    await safe_delete(ul_msg)
-                    done_msg = await safe_send(
-                        bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | FAILED"
-                    )
-                    if done_msg:
-                        done_messages.append(done_msg)
-                finally:
-                    upload_queue.task_done()
-
-            STATUS_STATE["uploading"] = "None"
-            STATUS_STATE["upload_percent"] = 100.0
-            STATUS_STATE["upload_speed"] = "0.00 MB/s"
-            STATUS_STATE["upload_eta"] = "Done"
-
-        await asyncio.gather(downloader_worker(), uploader_worker())
-
-        for msg in done_messages:
-            await safe_delete(msg)
-
-        if completed_items:
-            formatted_list = "\n".join(
-                f"`{link} | {fname}`" for link, fname in completed_items
+        except Exception as dl_err:
+            logger.error(f"Download failed for {url}: {dl_err}")
+            push_web_log(f"[DOWNLOAD FAILED] {url}: {dl_err}")
+            await safe_delete(dl_msg)
+            shutil.rmtree(item_dir, ignore_errors=True)
+            fail_msg = await safe_send(
+                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | FAILED ({dl_err})"
             )
-            final_text = f"processed all links given by user\n\n{formatted_list}"
-        else:
-            final_text = "processed all links given by user\n\n(No files succeeded)"
+            if fail_msg:
+                done_messages.append(fail_msg)
+            continue
 
-        if len(final_text) <= 4000:
-            await safe_send(bot, chat_id, final_text, parse_mode="Markdown")
-        else:
-            await safe_send(bot, chat_id, "processed all links given by user\n")
-            chunk = ""
-            for link, fname in completed_items:
-                line = f"`{link} | {fname}`\n"
-                if len(chunk) + len(line) > 3800:
-                    await safe_send(bot, chat_id, chunk, parse_mode="Markdown")
-                    chunk = line
-                else:
-                    chunk += line
-            if chunk:
+        # ---- STEP 2: UPLOAD & COPY CURRENT LINK ----
+        STATUS_STATE["downloading"] = "Idle (Uploading current file)"
+        STATUS_STATE["uploading"] = f"[{idx}/{total}] {filename}"
+        STATUS_STATE["upload_percent"] = 0.0
+        STATUS_STATE["upload_speed"] = "0.00 MB/s"
+        STATUS_STATE["upload_eta"] = "Starting..."
+
+        ul_msg = await safe_send(
+            bot, chat_id, f"⬆️ **𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :**\n\n{url} | {filename}"
+        )
+
+        try:
+            media = await upload_and_wrap_media(file_path)
+            if media is not None:
+                for attempt in range(3):
+                    try:
+                        uploaded_msg = await asyncio.wait_for(
+                            telethon_client.send_file(
+                                main_entity,
+                                media,
+                                force_document=False,
+                                supports_streaming=True,
+                            ),
+                            timeout=60.0,
+                        )
+                        await forward_to_channels(uploaded_msg)
+                        completed_items.append((url, filename))
+                        STATUS_STATE["completed"] += 1
+                        break
+                    except FloodWaitError as fw:
+                        await asyncio.sleep(fw.seconds + 5)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(3)
+
+            # Delete local file & folder immediately after uploading + copying
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            shutil.rmtree(item_dir, ignore_errors=True)
+
+            await safe_delete(ul_msg)
+            done_msg = await safe_send(
+                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | {filename}"
+            )
+            if done_msg:
+                done_messages.append(done_msg)
+
+            if idx < total:
+                await asyncio.sleep(SINGLE_FILE_DELAY)
+
+        except Exception as ul_err:
+            logger.error(f"Upload failed for {filename}: {ul_err}")
+            push_web_log(f"[UPLOAD FAILED] {filename}: {ul_err}")
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            shutil.rmtree(item_dir, ignore_errors=True)
+            await safe_delete(ul_msg)
+            done_msg = await safe_send(
+                bot, chat_id, f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :**\n\n{url} | FAILED"
+            )
+            if done_msg:
+                done_messages.append(done_msg)
+
+    # Delete all "done processing" messages in current batch run
+    for msg in done_messages:
+        await safe_delete(msg)
+
+    # Final summary message for this batch
+    if completed_items:
+        formatted_list = "\n".join(
+            f"`{link} | {fname}`" for link, fname in completed_items
+        )
+        final_text = f"processed all links given by user\n\n{formatted_list}"
+    else:
+        final_text = "processed all links given by user\n\n(No files succeeded)"
+
+    if len(final_text) <= 4000:
+        await safe_send(bot, chat_id, final_text, parse_mode="Markdown")
+    else:
+        await safe_send(bot, chat_id, "processed all links given by user\n")
+        chunk = ""
+        for link, fname in completed_items:
+            line = f"`{link} | {fname}`\n"
+            if len(chunk) + len(line) > 3800:
                 await safe_send(bot, chat_id, chunk, parse_mode="Markdown")
+                chunk = line
+            else:
+                chunk += line
+        if chunk:
+            await safe_send(bot, chat_id, chunk, parse_mode="Markdown")
 
-        STATUS_STATE["status"] = "Idle — Batch Completed"
-        push_web_log("Batch completed successfully.")
+    push_web_log(f"Finished batch ({len(completed_items)}/{total} succeeded).")
 
-    except Exception as fatal_err:
-        logger.error(f"Pipeline fatal error: {fatal_err}")
-        STATUS_STATE["status"] = f"Error: {fatal_err}"
-        await safe_send(bot, chat_id, f"❌ Error: {fatal_err}")
-    finally:
-        is_running = False
+
+async def queue_consumer_loop(bot):
+    """Background loop that pulls stacked user messages one by one in strict FIFO order."""
+    global is_worker_busy
+    while True:
+        chat_id, urls = await BATCH_QUEUE.get()
+        is_worker_busy = True
+        try:
+            await process_single_batch(bot, chat_id, urls)
+        except Exception as fatal_err:
+            logger.error(f"Batch fatal error: {fatal_err}")
+            push_web_log(f"Batch error: {fatal_err}")
+            await safe_send(bot, chat_id, f"❌ Error: {fatal_err}")
+        finally:
+            is_worker_busy = False
+            BATCH_QUEUE.task_done()
+            if BATCH_QUEUE.empty():
+                STATUS_STATE["status"] = "Idle — Ready for links"
+                STATUS_STATE["downloading"] = "None"
+                STATUS_STATE["uploading"] = "None"
+                STATUS_STATE["upload_percent"] = 100.0
+                STATUS_STATE["upload_speed"] = "0.00 MB/s"
+                STATUS_STATE["upload_eta"] = "Done"
 # ================================================================
 
 
@@ -1055,6 +1063,22 @@ def extract_urls(text: str) -> list[str]:
         return []
     urls = [u.rstrip(".,);]") for u in URL_REGEX.findall(text)]
     return list(dict.fromkeys(urls))
+
+
+async def enqueue_urls_from_user(update: Update, context: ContextTypes.DEFAULT_TYPE, urls: list[str]):
+    chat_id = update.effective_chat.id
+    # Calculate queue position before putting into queue
+    waiting_ahead = BATCH_QUEUE.qsize() + (1 if is_worker_busy else 0)
+    await BATCH_QUEUE.put((chat_id, urls))
+    push_web_log(f"Queued new message with {len(urls)} links (batches ahead: {waiting_ahead})")
+
+    if waiting_ahead > 0:
+        await safe_send(
+            context.bot,
+            chat_id,
+            f"📥 Added **{len(urls)} links** to stack (Batch #{waiting_ahead + 1} in queue — will start automatically after current batch finishes).",
+            parse_mode="Markdown",
+        )
 
 
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1067,14 +1091,15 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text(
-        "Paste your links directly here (one per line or space-separated), or send a `list.txt` file.",
+        "Paste your links directly here (one per line or space-separated), or send a `list.txt` file.\n\n"
+        "• Downloads & uploads strictly **1 link at a time** for maximum speed.\n"
+        "• Sending multiple messages stacks them automatically in queue.",
         parse_mode="Markdown",
         reply_markup=MAIN_KEYBOARD,
     )
 
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global is_running
     user_id = update.effective_user.id
     if user_id not in ALLOWED_USER_IDS:
         await update.message.reply_text(
@@ -1093,16 +1118,10 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text("No valid links found. Paste one or more URLs.")
         return
 
-    if is_running:
-        await update.message.reply_text("⏳ A batch is already running. Please wait until it completes.")
-        return
-
-    is_running = True
-    asyncio.create_task(run_pipeline(context.bot, update.effective_chat.id, urls))
+    await enqueue_urls_from_user(update, context, urls)
 
 
 async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global is_running
     user_id = update.effective_user.id
     if user_id not in ALLOWED_USER_IDS:
         return
@@ -1112,10 +1131,6 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         await update.message.reply_text("Please send a `.txt` file containing links or paste them directly.")
         return
 
-    if is_running:
-        await update.message.reply_text("⏳ A batch is already running. Please wait until it completes.")
-        return
-
     tg_file = await doc.get_file()
     data = await tg_file.download_as_bytearray()
     urls = extract_urls(data.decode("utf-8", errors="ignore"))
@@ -1123,22 +1138,27 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         await update.message.reply_text("No valid links found inside the `.txt` file.")
         return
 
-    is_running = True
-    asyncio.create_task(run_pipeline(context.bot, update.effective_chat.id, urls))
+    await enqueue_urls_from_user(update, context, urls)
 
 
 async def post_init(application):
+    global BATCH_QUEUE, worker_task
+    BATCH_QUEUE = asyncio.Queue()
     await resolve_channels()
     await upload_pool.ensure_ready()
+    worker_task = asyncio.create_task(queue_consumer_loop(application.bot))
+
     msg = (
         f"Connected to Telegram ({MAIN_CHANNEL} + {len(forward_entities)} channels) | "
-        f"Workers: {PARALLEL_WORKERS}x | cryptg: {HAS_CRYPTG}"
+        f"Sequential Queue Ready | Workers: {PARALLEL_WORKERS}x | cryptg: {HAS_CRYPTG}"
     )
     logger.info(msg)
     push_web_log(msg)
 
 
 async def post_shutdown(application):
+    if worker_task:
+        worker_task.cancel()
     await upload_pool.reset()
     if telethon_client.is_connected():
         await telethon_client.disconnect()
