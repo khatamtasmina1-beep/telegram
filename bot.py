@@ -87,6 +87,7 @@ INFLIGHT_PER_WORKER = 2
 CHUNK_SIZE_KB = 512
 SINGLE_FILE_DELAY = 0.5
 UPLOAD_TIMEOUT = 1800.0
+HISTORY_SCAN_DEPTH = 150  # How many recent message IDs backwards to scan for unfinished batches
 # =================================================
 
 BASE_DIR = (
@@ -99,11 +100,13 @@ SESSION_DIR = os.path.join(BASE_DIR, "TelegramBotSession")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 os.makedirs(SESSION_DIR, exist_ok=True)
 SESSION_PATH = os.path.join(SESSION_DIR, "indianreelsszz_bot")
+ANCHOR_FILE = os.path.join(BASE_DIR, "chat_anchors.json")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 HELP_BTN_TEXT = "📋 Send Links"
+RECOVER_BTN_TEXT = "🔄 Resume Unfinished"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    [[KeyboardButton(HELP_BTN_TEXT)]],
+    [[KeyboardButton(HELP_BTN_TEXT), KeyboardButton(RECOVER_BTN_TEXT)]],
     resize_keyboard=True,
     is_persistent=True,
 )
@@ -121,13 +124,16 @@ telethon_client = TelegramClient(
 
 main_entity = None
 forward_entities = {}
+bot_user_id = None
 cpu_semaphore = asyncio.Semaphore(2)
-URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
+URL_REGEX = re.compile(r"https?://[^\s<>\"'`]+")
 
 # Global sequential queue for incoming user messages (batches)
+# Queue items are tuples: (chat_id, urls, existing_done_msg_ids, existing_completed_pairs)
 BATCH_QUEUE: asyncio.Queue = None
 worker_task: asyncio.Task = None
 is_worker_busy = False
+recovery_lock = asyncio.Lock()
 
 # ================= LIVE WEB STATUS STATE =================
 STATUS_STATE = {
@@ -152,8 +158,32 @@ STATUS_STATE = {
 def push_web_log(msg: str):
     timestamp = time.strftime("%H:%M:%S")
     STATUS_STATE["recent_logs"].append(f"[{timestamp}] {msg}")
-    if len(STATUS_STATE["recent_logs"]) > 50:
-        STATUS_STATE["recent_logs"] = STATUS_STATE["recent_logs"][-50:]
+    if len(STATUS_STATE["recent_logs"]) > 60:
+        STATUS_STATE["recent_logs"] = STATUS_STATE["recent_logs"][-60:]
+
+
+def _load_anchors() -> dict:
+    if os.path.exists(ANCHOR_FILE):
+        try:
+            with open(ANCHOR_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def update_chat_anchor(chat_id: int, msg_id: int):
+    if not chat_id or not msg_id:
+        return
+    anchors = _load_anchors()
+    key = str(chat_id)
+    if msg_id > anchors.get(key, 0):
+        anchors[key] = msg_id
+        try:
+            with open(ANCHOR_FILE, "w", encoding="utf-8") as f:
+                json.dump(anchors, f)
+        except Exception:
+            pass
 
 
 class StatusPageHandler(BaseHTTPRequestHandler):
@@ -211,7 +241,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
 </head>
 <body>
   <div class="card">
-    <h2><span class="dot" id="liveDot"></span>Telegram Sequential Queue (1-by-1 Live)</h2>
+    <h2><span class="dot" id="liveDot"></span>Telegram Sequential Queue (Auto-Recovery Enabled)</h2>
     <div class="row"><span class="label">State:</span> <b id="stateText">Connecting...</b> &nbsp;|&nbsp; <span id="engineInfo" style="color:#8b949e;"></span></div>
     <div class="row"><span class="label">Current Batch:</span> <span id="batchText">0 / 0 links</span> &nbsp;|&nbsp; <b>Waiting Batches in Stack:</b> <span id="queuedText">0</span></div>
 
@@ -363,7 +393,7 @@ async def parallel_upload_file(
     part_size = CHUNK_SIZE_KB * 1024
     part_count = math.ceil(file_size / part_size)
     is_big = file_size > 10 * 1024 * 1024
-    file_id = random.randint(-263, 263 - 1)
+    file_id = random.randint(-2**63, 2**63 - 1)
 
     queue = asyncio.Queue()
     for part_index in range(part_count):
@@ -451,7 +481,7 @@ async def parallel_upload_file(
 async def safe_send(bot, chat_id: int, text: str, parse_mode: str = None, reply_markup=None):
     for attempt in range(4):
         try:
-            return await bot.send_message(
+            msg = await bot.send_message(
                 chat_id=chat_id,
                 text=text,
                 parse_mode=parse_mode,
@@ -461,6 +491,9 @@ async def safe_send(bot, chat_id: int, text: str, parse_mode: str = None, reply_
                 write_timeout=25,
                 connect_timeout=25,
             )
+            if msg:
+                update_chat_anchor(chat_id, msg.message_id)
+            return msg
         except RetryAfter as ra:
             await asyncio.sleep(ra.retry_after + 1)
         except Exception as e:
@@ -469,12 +502,12 @@ async def safe_send(bot, chat_id: int, text: str, parse_mode: str = None, reply_
     return None
 
 
-async def safe_delete(msg):
-    if msg is None:
+async def safe_delete_by_id(bot, chat_id: int, message_id: int):
+    if not chat_id or not message_id:
         return
     for attempt in range(3):
         try:
-            await msg.delete()
+            await bot.delete_message(chat_id=chat_id, message_id=message_id)
             return
         except RetryAfter as ra:
             await asyncio.sleep(ra.retry_after + 1)
@@ -482,10 +515,172 @@ async def safe_delete(msg):
             return
         except Exception:
             await asyncio.sleep(1)
+
+
+async def safe_delete(msg):
+    if msg is None:
+        return
+    await safe_delete_by_id(msg.get_bot(), msg.chat_id, msg.message_id)
 # ================================================================
 
 
-# ================= YT-DLP DOWNLOADER (FULL BANDWIDTH SINGLE-STEP) =================
+# ================= CHAT HISTORY AUTO-RECOVERY ENGINE =================
+def normalize_url(url: str) -> str:
+    return url.strip().rstrip(".,);]`")
+
+
+async def recover_unfinished_from_chat(bot, chat_id: int, known_msg_id: int = 0) -> int:
+    """
+    Scans recent Telegram chat messages using Telethon get_messages(ids=...) to recover:
+    1) Any interrupted '⬇️ 𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :' or '⬆️ 𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚 :' message -> deletes it and retries its URL.
+    2) Any unfinished links from the user's original batch message(s) that do not yet have a
+       '✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :' message after them.
+    """
+    global bot_user_id
+    async with recovery_lock:
+        try:
+            await resolve_channels()
+            if bot_user_id is None:
+                me = await telethon_client.get_me()
+                bot_user_id = me.id
+
+            anchors = _load_anchors()
+            anchor_id = max(known_msg_id, anchors.get(str(chat_id), 0))
+            if anchor_id <= 0:
+                # Probe latest message ID by sending & immediately deleting a silent check if no anchor exists
+                probe = await safe_send(bot, chat_id, "🔍 Checking for unfinished tasks...")
+                if not probe:
+                    return 0
+                anchor_id = probe.message_id
+                await safe_delete(probe)
+
+            update_chat_anchor(chat_id, anchor_id)
+
+            # Look slightly above anchor_id too in case messages arrived right before restart
+            top_id = anchor_id + 15
+            bottom_id = max(1, top_id - HISTORY_SCAN_DEPTH)
+            id_list = list(range(bottom_id, top_id + 1))
+
+            raw_msgs = await telethon_client.get_messages(chat_id, ids=id_list)
+            valid_msgs = [m for m in raw_msgs if m is not None and getattr(m, "text", None)]
+            valid_msgs.sort(key=lambda m: m.id)
+
+            if not valid_msgs:
+                return 0
+
+            # Find the latest final summary message ("processed all links given by user" or multi-line final summary)
+            # Only recover items that occurred AFTER the last completed batch summary!
+            last_summary_idx = -1
+            for i, m in enumerate(valid_msgs):
+                txt = m.text or ""
+                if m.sender_id == bot_user_id and "processed all links given by user" in txt.lower():
+                    last_summary_idx = i
+
+            recent_slice = valid_msgs[last_summary_idx + 1 :]
+            if not recent_slice:
+                return 0
+
+            dangling_status_msgs = []
+            done_msg_ids = []
+            completed_url_map = {}   # norm_url -> (raw_url, filename)
+            user_batch_urls = []     # Ordered URLs from user's message(s) after last summary
+            dangling_urls = []       # URLs from dangling Downloading/Uploading messages
+
+            for m in recent_slice:
+                txt = m.text or ""
+                is_bot = (m.sender_id == bot_user_id)
+
+                if is_bot:
+                    if "𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗶𝗡𝗚" in txt or "𝗨𝗣𝗟𝗢𝗔𝗗𝗶𝗡𝗚" in txt or "downloading " in txt.lower() or "uploading " in txt.lower():
+                        dangling_status_msgs.append(m)
+                        found = extract_urls(txt)
+                        for u in found:
+                            dangling_urls.append(u)
+
+                    elif "𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚" in txt or "done processing" in txt.lower():
+                        done_msg_ids.append(m.id)
+                        # Extract "url | filename" from the done message
+                        for line in txt.splitlines():
+                            if "|" in line and "http" in line:
+                                parts = line.strip("` ").split("|", 1)
+                                u_raw = normalize_url(parts[0])
+                                fname = parts[1].strip("` ")
+                                if u_raw.startswith("http"):
+                                    completed_url_map[u_raw] = (u_raw, fname)
+                else:
+                    # User message containing links
+                    found = extract_urls(txt)
+                    if found:
+                        for u in found:
+                            if normalize_url(u) not in [normalize_url(x) for x in user_batch_urls]:
+                                user_batch_urls.append(u)
+
+            # Delete any dangling "Downloading..." or "Uploading..." messages left by crash
+            for dm in dangling_status_msgs:
+                logger.info(f"[Recovery] Deleting dangling status message ID {dm.id}")
+                await safe_delete_by_id(bot, chat_id, dm.id)
+
+            # Build ordered list of remaining URLs to process:
+            # 1) Dangling interrupted URL(s) first (if not already marked Done)
+            # 2) Remaining uncompleted URLs from the user's batch message(s) in exact order
+            remaining_urls = []
+            seen_norm = set(completed_url_map.keys())
+
+            for u in dangling_urls + user_batch_urls:
+                nu = normalize_url(u)
+                if nu not in seen_norm:
+                    seen_norm.add(nu)
+                    remaining_urls.append(u)
+
+            if not remaining_urls:
+                # If all URLs were actually done before crash, just clean up old done messages & send final summary
+                if done_msg_ids and completed_url_map:
+                    for mid in done_msg_ids:
+                        await safe_delete_by_id(bot, chat_id, mid)
+                    formatted_list = "\n".join(
+                        f"`{link} | {fname}`" for link, fname in completed_url_map.values()
+                    )
+                    await safe_send(
+                        bot,
+                        chat_id,
+                        f"processed all links given by user\n\n{formatted_list}",
+                        parse_mode="Markdown",
+                    )
+                return 0
+
+            # Avoid re-queuing URLs already sitting inside BATCH_QUEUE
+            already_queued_norms = set()
+            if BATCH_QUEUE is not None:
+                for q_item in list(BATCH_QUEUE._queue):
+                    for qu in q_item[1]:
+                        already_queued_norms.add(normalize_url(qu))
+
+            final_to_recover = [
+                u for u in remaining_urls if normalize_url(u) not in already_queued_norms
+            ]
+            if not final_to_recover:
+                return 0
+
+            existing_completed_pairs = list(completed_url_map.values())
+            push_web_log(
+                f"[AUTO-RECOVERY] Found {len(final_to_recover)} unfinished links in chat history (already done: {len(existing_completed_pairs)})."
+            )
+            await safe_send(
+                bot,
+                chat_id,
+                f"🔄 **Recovered {len(final_to_recover)} unfinished links** from previous interrupted run (resuming with retry)...",
+                parse_mode="Markdown",
+            )
+            await BATCH_QUEUE.put((chat_id, final_to_recover, done_msg_ids, existing_completed_pairs))
+            return len(final_to_recover)
+
+        except Exception as rec_err:
+            logger.error(f"[Auto-Recovery Error] {rec_err}")
+            return 0
+# ================================================================
+
+
+# ================= YT-DLP DOWNLOADER WITH RETRY =================
 def _probe_filename_sync(url: str) -> str:
     ydl_opts = {
         "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best[height<=720]/best",
@@ -561,7 +756,6 @@ def _download_single_url_sync(url: str, item_dir: str, label: str):
         "outtmpl": os.path.join(item_dir, "%(title).120s.%(ext)s"),
         "windowsfilenames": True,
         "impersonate": ImpersonateTarget("chrome"),
-        # Full 12-thread fragment download since uploader is idle during download step
         "concurrent_fragment_downloads": 12,
         "buffersize": 1024 * 128,
         "continuedl": True,
@@ -607,6 +801,23 @@ def _download_single_url_sync(url: str, item_dir: str, label: str):
             final_path = max(candidates, key=os.path.getsize)
 
         return final_path, os.path.basename(final_path)
+
+
+async def download_with_retries(url: str, item_dir: str, label: str, max_attempts: int = 3):
+    """Retries full yt-dlp download up to max_attempts times before giving up on a link."""
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            if attempt > 1:
+                push_web_log(f"[DOWNLOAD RETRY {attempt}/{max_attempts}] {label}")
+                shutil.rmtree(item_dir, ignore_errors=True)
+            return await asyncio.to_thread(_download_single_url_sync, url, item_dir, label)
+        except Exception as err:
+            last_err = err
+            logger.warning(f"[Download attempt {attempt}/{max_attempts} failed] {url}: {err}")
+            if attempt < max_attempts:
+                await asyncio.sleep(3 * attempt)
+    raise last_err
 # ================================================================
 
 
@@ -880,7 +1091,13 @@ async def upload_and_wrap_media(file_path: str):
 
 
 # ================= STRICT 1-BY-1 SEQUENTIAL BATCH PROCESSOR =================
-async def process_single_batch(bot, chat_id: int, urls: list[str]):
+async def process_single_batch(
+    bot,
+    chat_id: int,
+    urls: list[str],
+    existing_done_msg_ids: list[int] = None,
+    existing_completed_pairs: list[tuple] = None,
+):
     """Processes every link in a batch strictly one-by-one: Download -> Upload -> Copy -> Delete -> Next."""
     await resolve_channels()
 
@@ -890,16 +1107,17 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
     STATUS_STATE["completed"] = 0
     push_web_log(f"Started sequential batch of {total} links (cryptg={HAS_CRYPTG}, workers={PARALLEL_WORKERS})")
 
-    await safe_send(bot, chat_id, f"{total} links found")
+    if not existing_completed_pairs:
+        await safe_send(bot, chat_id, f"{total} links found")
 
-    done_messages = []
-    completed_items = []
+    done_msg_ids = list(existing_done_msg_ids or [])
+    completed_items = list(existing_completed_pairs or [])
 
     for idx, url in enumerate(urls, start=1):
         item_dir = os.path.join(DOWNLOAD_DIR, f"item_{int(time.time())}_{idx}")
         probed_name = await asyncio.to_thread(_probe_filename_sync, url)
 
-        # ---- STEP 1: DOWNLOAD CURRENT LINK ----
+        # ---- STEP 1: DOWNLOAD CURRENT LINK (WITH RETRIES) ----
         STATUS_STATE["downloading"] = f"[{idx}/{total}] {probed_name}"
         STATUS_STATE["download_percent"] = 0.0
         STATUS_STATE["download_speed"] = "0.00 MB/s"
@@ -916,8 +1134,8 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
         )
 
         try:
-            file_path, filename = await asyncio.to_thread(
-                _download_single_url_sync, url, item_dir, probed_name
+            file_path, filename = await download_with_retries(
+                url, item_dir, probed_name, max_attempts=3
             )
             STATUS_STATE["download_percent"] = 100.0
             STATUS_STATE["download_speed"] = "0.00 MB/s"
@@ -934,7 +1152,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
                 bot, chat_id, f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n`{url} | FAILED ({dl_err})`"
             )
             if fail_msg:
-                done_messages.append(fail_msg)
+                done_msg_ids.append(fail_msg.message_id)
             continue
 
         # ---- STEP 2: UPLOAD & COPY CURRENT LINK ----
@@ -983,7 +1201,7 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
                 bot, chat_id, f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n`{url} | {filename}`"
             )
             if done_msg:
-                done_messages.append(done_msg)
+                done_msg_ids.append(done_msg.message_id)
 
             if idx < total:
                 await asyncio.sleep(SINGLE_FILE_DELAY)
@@ -999,20 +1217,20 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
                 bot, chat_id, f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n`{url} | FAILED`"
             )
             if done_msg:
-                done_messages.append(done_msg)
+                done_msg_ids.append(done_msg.message_id)
 
-    # Delete all "done processing" messages in current batch run
-    for msg in done_messages:
-        await safe_delete(msg)
+    # Delete all "done processing" messages in current batch run (including pre-restart ones)
+    for mid in done_msg_ids:
+        await safe_delete_by_id(bot, chat_id, mid)
 
     # Final summary message for this batch
     if completed_items:
         formatted_list = "\n".join(
             f"`{link} | {fname}`" for link, fname in completed_items
         )
-        final_text = f"✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n{formatted_list}"
+        final_text = f"processed all links given by user\n\n{formatted_list}"
     else:
-        final_text = "✅ 𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :\n\n(No files succeeded)"
+        final_text = "processed all links given by user\n\n(No files succeeded)"
 
     if len(final_text) <= 4000:
         await safe_send(bot, chat_id, final_text, parse_mode="Markdown")
@@ -1033,13 +1251,23 @@ async def process_single_batch(bot, chat_id: int, urls: list[str]):
 
 
 async def queue_consumer_loop(bot):
-    """Background loop that pulls stacked user messages one by one in strict FIFO order."""
+    """
+    Background loop that pulls stacked user messages one by one in strict FIFO order.
+    Before entering hold/idle state when queue empties, re-checks chat history for any
+    unprocessed/interrupted messages so nothing is ever left behind.
+    """
     global is_worker_busy
     while True:
-        chat_id, urls = await BATCH_QUEUE.get()
+        chat_id, urls, existing_done_ids, existing_completed = await BATCH_QUEUE.get()
         is_worker_busy = True
         try:
-            await process_single_batch(bot, chat_id, urls)
+            await process_single_batch(
+                bot,
+                chat_id,
+                urls,
+                existing_done_msg_ids=existing_done_ids,
+                existing_completed_pairs=existing_completed,
+            )
         except Exception as fatal_err:
             logger.error(f"Batch fatal error: {fatal_err}")
             push_web_log(f"Batch error: {fatal_err}")
@@ -1047,13 +1275,17 @@ async def queue_consumer_loop(bot):
         finally:
             is_worker_busy = False
             BATCH_QUEUE.task_done()
+
+            # Before going to hold/idle state, check if any unfinished message exists in chat
             if BATCH_QUEUE.empty():
-                STATUS_STATE["status"] = "Idle — Ready for links"
-                STATUS_STATE["downloading"] = "None"
-                STATUS_STATE["uploading"] = "None"
-                STATUS_STATE["upload_percent"] = 100.0
-                STATUS_STATE["upload_speed"] = "0.00 MB/s"
-                STATUS_STATE["upload_eta"] = "Done"
+                recovered = await recover_unfinished_from_chat(bot, chat_id)
+                if recovered == 0 and BATCH_QUEUE.empty():
+                    STATUS_STATE["status"] = "Idle (Hold) — Ready for links"
+                    STATUS_STATE["downloading"] = "None"
+                    STATUS_STATE["uploading"] = "None"
+                    STATUS_STATE["upload_percent"] = 100.0
+                    STATUS_STATE["upload_speed"] = "0.00 MB/s"
+                    STATUS_STATE["upload_eta"] = "Done"
 # ================================================================
 
 
@@ -1061,15 +1293,17 @@ async def queue_consumer_loop(bot):
 def extract_urls(text: str) -> list[str]:
     if not text:
         return []
-    urls = [u.rstrip(".,);]") for u in URL_REGEX.findall(text)]
+    urls = [u.rstrip(".,);]`") for u in URL_REGEX.findall(text)]
     return list(dict.fromkeys(urls))
 
 
 async def enqueue_urls_from_user(update: Update, context: ContextTypes.DEFAULT_TYPE, urls: list[str]):
     chat_id = update.effective_chat.id
-    # Calculate queue position before putting into queue
+    if update.message:
+        update_chat_anchor(chat_id, update.message.message_id)
+
     waiting_ahead = BATCH_QUEUE.qsize() + (1 if is_worker_busy else 0)
-    await BATCH_QUEUE.put((chat_id, urls))
+    await BATCH_QUEUE.put((chat_id, urls, [], []))
     push_web_log(f"Queued new message with {len(urls)} links (batches ahead: {waiting_ahead})")
 
     if waiting_ahead > 0:
@@ -1090,13 +1324,30 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    chat_id = update.effective_chat.id
+    update_chat_anchor(chat_id, update.message.message_id)
+
     await update.message.reply_text(
         "Paste your links directly here (one per line or space-separated), or send a `list.txt` file.\n\n"
         "• Downloads & uploads strictly 1 link at a time for maximum speed.\n"
-        "• Sending multiple messages stacks them automatically in queue.",
+        "• Auto-recovers interrupted downloads on Render restart or `/recover`.",
         parse_mode="Markdown",
         reply_markup=MAIN_KEYBOARD,
     )
+    if not is_worker_busy and BATCH_QUEUE.empty():
+        asyncio.create_task(recover_unfinished_from_chat(context.bot, chat_id, update.message.message_id))
+
+
+async def handle_recover_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in ALLOWED_USER_IDS:
+        return
+
+    chat_id = update.effective_chat.id
+    update_chat_anchor(chat_id, update.message.message_id)
+    count = await recover_unfinished_from_chat(context.bot, chat_id, update.message.message_id)
+    if count == 0:
+        await safe_send(context.bot, chat_id, "✅ No unfinished downloads found in recent chat history.")
 
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1108,9 +1359,15 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
+    chat_id = update.effective_chat.id
+    update_chat_anchor(chat_id, update.message.message_id)
+
     text = update.message.text or ""
     if text.strip() == HELP_BTN_TEXT:
         await handle_start(update, context)
+        return
+    if text.strip() == RECOVER_BTN_TEXT:
+        await handle_recover_command(update, context)
         return
 
     urls = extract_urls(text)
@@ -1125,6 +1382,9 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
     user_id = update.effective_user.id
     if user_id not in ALLOWED_USER_IDS:
         return
+
+    chat_id = update.effective_chat.id
+    update_chat_anchor(chat_id, update.message.message_id)
 
     doc = update.message.document
     if not doc or not (doc.file_name or "").lower().endswith(".txt"):
@@ -1150,10 +1410,14 @@ async def post_init(application):
 
     msg = (
         f"Connected to Telegram ({MAIN_CHANNEL} + {len(forward_entities)} channels) | "
-        f"Sequential Queue Ready | Workers: {PARALLEL_WORKERS}x | cryptg: {HAS_CRYPTG}"
+        f"Sequential Queue + Auto-Recovery Ready | Workers: {PARALLEL_WORKERS}x | cryptg: {HAS_CRYPTG}"
     )
     logger.info(msg)
     push_web_log(msg)
+
+    # Immediately scan allowed user chats on startup for any interrupted downloads before entering idle/hold
+    for uid in ALLOWED_USER_IDS:
+        asyncio.create_task(recover_unfinished_from_chat(application.bot, uid))
 
 
 async def post_shutdown(application):
@@ -1179,6 +1443,7 @@ def main():
         .build()
     )
     app.add_handler(CommandHandler("start", handle_start))
+    app.add_handler(CommandHandler("recover", handle_recover_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
     app.run_polling(drop_pending_updates=True)
