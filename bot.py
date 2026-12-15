@@ -79,7 +79,6 @@ ALLOWED_USER_IDS = {
 }
 
 PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None
-# Tuned for 512 MB RAM containers so parallel upload + TLS buffers never trigger OOM
 PARALLEL_WORKERS = int(os.environ.get("PARALLEL_WORKERS", 5))
 INFLIGHT_PER_WORKER = 1
 CHUNK_SIZE_KB = 512
@@ -671,20 +670,33 @@ async def recover_unfinished_from_chat(bot, chat_id: int, known_msg_id: int = 0)
 # ================================================================
 
 
-# ================= MEMORY-SAFE YT-DLP DOWNLOADER =================
-def _probe_filename_sync(url: str) -> str:
-    ydl_opts = {
+# ================= MEMORY-SAFE YT-DLP DOWNLOADER (WITH AGE/GEO BYPASS) =================
+def _build_base_ydl_opts() -> dict:
+    cookies_path = os.path.join(BASE_DIR, "cookies.txt")
+    opts = {
         "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best[height<=720]/best",
         "merge_output_format": "mp4",
-        "outtmpl": "%(title).120s.mp4",
         "windowsfilenames": True,
         "impersonate": ImpersonateTarget("chrome"),
-        "socket_timeout": 15,
+        "geo_bypass": True,
+        "http_headers": {
+            "Cookie": "accessAgeDisclaimerPH=1; accessAgeDisclaimerUK=1; age_verified=1",
+        },
+        "socket_timeout": 20,
         "quiet": True,
         "no_warnings": True,
     }
+    if os.path.exists(cookies_path):
+        opts["cookiefile"] = cookies_path
     if PROXY_URL:
-        ydl_opts["proxy"] = PROXY_URL
+        opts["proxy"] = PROXY_URL
+    return opts
+
+
+def _probe_filename_sync(url: str) -> str:
+    ydl_opts = _build_base_ydl_opts()
+    ydl_opts["outtmpl"] = "%(title).120s.mp4"
+    ydl_opts["socket_timeout"] = 15
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -743,13 +755,9 @@ def _download_single_url_sync(url: str, item_dir: str, label: str):
             STATUS_STATE["download_eta"] = "Merging..."
             push_web_log(f"[DOWNLOAD MERGING] {label}")
 
-    ydl_opts = {
-        "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best[height<=720]/best",
-        "merge_output_format": "mp4",
+    ydl_opts = _build_base_ydl_opts()
+    ydl_opts.update({
         "outtmpl": os.path.join(item_dir, "%(title).120s.%(ext)s"),
-        "windowsfilenames": True,
-        "impersonate": ImpersonateTarget("chrome"),
-        # 4 fragment workers + 64KB buffer keeps peak heap usage low inside 512MB RAM
         "concurrent_fragment_downloads": 4,
         "buffersize": 1024 * 64,
         "http_chunk_size": 2097152,
@@ -757,14 +765,9 @@ def _download_single_url_sync(url: str, item_dir: str, label: str):
         "nooverwrites": False,
         "retries": 15,
         "fragment_retries": 15,
-        "socket_timeout": 20,
         "ignoreerrors": False,
         "progress_hooks": [dl_progress_hook],
-        "quiet": True,
-        "no_warnings": True,
-    }
-    if PROXY_URL:
-        ydl_opts["proxy"] = PROXY_URL
+    })
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -812,7 +815,11 @@ async def download_with_retries(url: str, item_dir: str, label: str, max_attempt
             return await asyncio.to_thread(_download_single_url_sync, url, item_dir, label)
         except Exception as err:
             last_err = err
+            err_lower = str(err).lower()
             logger.warning(f"[Download attempt {attempt}/{max_attempts} failed] {url}: {err}")
+            # Do not retry deleted or private/login-gated videos 3 times unnecessarily
+            if "may be deleted or require login" in err_lower or "video is private" in err_lower:
+                break
             if attempt < max_attempts:
                 await asyncio.sleep(3 * attempt)
     raise last_err
@@ -1409,7 +1416,6 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
 
 async def post_init(application):
     global BATCH_QUEUE, worker_task
-    # Clean leftover temp folders from any prior OOM crash before starting
     shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
