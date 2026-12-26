@@ -82,7 +82,7 @@ FORWARD_CHANNELS = ["@twitterpanu2", "@twitterpanu3", "@twitterpanu4"]
 
 ALLOWED_USER_IDS = {2007860433}
 
-DOWN_PATH = "D:/ph/downloads"
+DOWN_PATH = "C:/ph/downloads"
 MAX_BYTES_ABOVE_1080P = 2 * 1024 * 1024 * 1024  # 2 GiB
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
