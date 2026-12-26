@@ -1050,7 +1050,7 @@ async def process_job(job: dict):
         }
 
         initial_dl_card = (
-            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {progress_info['total']}` links done.\n\n"
+            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** \n\n"
             f"```\n{format_progress_text(progress_tracker[dl_key], typ='download')}\n```"
         )
         status_msg = await safe_send(bot, chat_id, initial_dl_card)
@@ -1138,14 +1138,14 @@ async def process_job(job: dict):
         await safe_send(
             bot,
             chat_id,
-            f"✅ **Link `{idx}/{total_links}` downloaded, uploaded & deleted ({uploaded_count_for_link} file(s)):**\n`{url}`"
+            f"** 𝗟𝗶𝗻𝗸𝘀 𝗗𝗼𝗻𝗲 `{idx}/{total_links}` 𝗗𝗼𝘄𝗻𝗹𝗼𝗮𝗱𝗲𝗱, 𝗨𝗽𝗹𝗼𝗮𝗱𝗲𝗱 𝗮𝗻𝗱 𝗗𝗲𝗹𝗲𝘁𝗲𝗱 𝗦𝘂𝗰𝗰𝗲𝘀𝘀𝗳𝘂𝗹𝗹𝘆 ({uploaded_count_for_link} file(s)):**\n`{url}` ✅"
         )
 
     # 4. All links in this message finished -> REPLY to the user's original message
     await safe_send(
         bot,
         chat_id,
-        f"🎉 **All links has been downloaded & processed (`{total_links}/{total_links}`)!**",
+        f"🎉 **𝗔𝗹𝗹 𝗟𝗶𝗡𝗞𝗦 𝗛𝗮𝗦 𝗕𝗘𝗲𝗡 𝗗𝗼𝗪𝗡𝗟𝗢𝗔𝗗𝗘𝗗 𝗮𝗡𝗗 𝗣𝗥𝗼𝗖𝗲𝗦𝗦𝗘𝗗 🫰 (`{total_links}/{total_links}`)!**",
         reply_to_message_id=orig_msg_id
     )
 
