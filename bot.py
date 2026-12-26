@@ -705,7 +705,7 @@ async def telegram_progress_loop(key, status_msg, typ: str = "upload"):
             continue
 
         card_text = (
-            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {progress_info['total']}` links done.\n\n"
+            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** \n\n"
             f"```\n{format_progress_text(p, typ=typ)}\n```"
         )
         if card_text != last_text:
