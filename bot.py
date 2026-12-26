@@ -127,7 +127,7 @@ progress_info = {"uploaded": 0, "total": 0}
 progress_tracker = {}
 tg_flood_until = 0.0
 
-# FIFO queue storing dicts: {"bot": bot, "chat_id": int, "message": Message, "urls": list[str]}
+# FIFO queue storing dicts: {"bot": bot, "chat_id": int, "message_id": int, "urls": list[str]}
 job_queue: asyncio.Queue = asyncio.Queue()
 queue_worker_task = None
 
@@ -295,7 +295,15 @@ def format_eta(seconds):
     return f"{h}:{m:02d}:{s:02d}"
 
 
-def download_single_with_progress(url, base_opts, chosen_format, title, custom_outtmpl=None, referer=None):
+def download_single_with_progress(
+    url,
+    base_opts,
+    chosen_format,
+    title,
+    custom_outtmpl=None,
+    referer=None,
+    progress_key=None,
+):
     progress = Progress(
         TextColumn("  "),
         BarColumn(bar_width=40),
@@ -315,8 +323,21 @@ def download_single_with_progress(url, base_opts, chosen_format, title, custom_o
         if status == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             downloaded = d.get("downloaded_bytes") or 0
-            speed_str = format_speed(d.get("speed"))
-            eta_str = format_eta(d.get("eta"))
+            speed_bps = d.get("speed") or 0
+            eta_sec = d.get("eta") or 0
+            speed_str = format_speed(speed_bps)
+            eta_str = format_eta(eta_sec)
+
+            if progress_key is not None:
+                percent = (downloaded / total * 100.0) if total > 0 else 0.0
+                progress_tracker[progress_key] = {
+                    "file_name": title[:45],
+                    "current": downloaded,
+                    "total": total,
+                    "percent": percent,
+                    "speed": speed_bps / (1024 * 1024),
+                    "time_left": float(eta_sec) if eta_sec else 0.0,
+                }
 
             if task_id is None:
                 task_id = progress.add_task(
@@ -368,7 +389,7 @@ def download_single_with_progress(url, base_opts, chosen_format, title, custom_o
         print("Saved to ✔️ : unknown location\n")
 
 
-def download_single_url(url, output_dir):
+def download_single_url(url, output_dir, progress_key=None):
     """Downloads a single URL into output_dir and returns list of downloaded file paths."""
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
@@ -410,6 +431,7 @@ def download_single_url(url, output_dir):
             safe_title,
             custom_outtmpl=custom_out,
             referer="https://mydaddy.cc/",
+            progress_key=progress_key,
         )
     else:
         with yt_dlp.YoutubeDL({**base_opts, "no_warnings": True}) as ydl:
@@ -426,7 +448,13 @@ def download_single_url(url, output_dir):
                 title = entry.get("title") or target_url
                 chosen_format = pick_format(entry)
                 print(f"\nDownloading ⬇️ {title}\n")
-                download_single_with_progress(target_url, base_opts, chosen_format, title)
+                download_single_with_progress(
+                    target_url,
+                    base_opts,
+                    chosen_format,
+                    title,
+                    progress_key=progress_key,
+                )
 
     after_files = set(os.listdir(output_dir))
     new_media = []
@@ -582,9 +610,10 @@ def format_progress_text(p: dict, typ: str = "upload") -> str:
     tot_mb = p.get("total", 0) / (1024 * 1024)
     speed = p.get("speed", 0.0)
     eta = p.get("time_left", 0.0)
+    mode_tag = f" ({PARALLEL_WORKERS}x Parallel)" if typ == "upload" else ""
 
     return (
-        f" 𝗖𝘂𝗿𝗿𝗲𝗻𝘁𝗹𝘆  > {typ.capitalize()}ing..... Your File ({PARALLEL_WORKERS}x Parallel)\n\n"
+        f" 𝗖𝘂𝗿𝗿𝗲𝗻𝘁𝗹𝘆  > {typ.capitalize()}ing..... Your File{mode_tag}\n\n"
         f"𝗙𝗶𝗟𝗘 𝗡𝗔𝗠𝗘 >  {p.get('file_name', 'Unknown')}\n\n"
         f"{bar} {percent:.2f}%\n\n"
         f"> {cur_mb:.2f} 𝗠𝗕 𝗼𝗳 {tot_mb:.2f} 𝗠𝗕\n"
@@ -657,17 +686,17 @@ async def safe_delete(msg):
         pass
 
 
-async def terminal_progress_loop(key):
+async def terminal_progress_loop(key, typ: str = "upload"):
     while key in progress_tracker:
         p = progress_tracker.get(key)
         if p:
             print("\n" + "=" * 56)
-            print(format_progress_text(p, typ="upload"))
+            print(format_progress_text(p, typ=typ))
             print("=" * 56)
         await asyncio.sleep(TERMINAL_UPDATE_INTERVAL)
 
 
-async def telegram_progress_loop(key, status_msg):
+async def telegram_progress_loop(key, status_msg, typ: str = "upload"):
     last_text = ""
     while key in progress_tracker:
         await asyncio.sleep(TELEGRAM_UPDATE_INTERVAL)
@@ -677,7 +706,7 @@ async def telegram_progress_loop(key, status_msg):
 
         card_text = (
             f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {progress_info['total']}` links done.\n\n"
-            f"```\n{format_progress_text(p, typ='upload')}\n```"
+            f"```\n{format_progress_text(p, typ=typ)}\n```"
         )
         if card_text != last_text:
             last_text = card_text
@@ -884,8 +913,8 @@ async def upload_and_wrap_media(
                 "time_left": eta,
             }
 
-        term_task = asyncio.create_task(terminal_progress_loop(key))
-        tg_task = asyncio.create_task(telegram_progress_loop(key, status_msg))
+        term_task = asyncio.create_task(terminal_progress_loop(key, typ="upload"))
+        tg_task = asyncio.create_task(telegram_progress_loop(key, status_msg, typ="upload"))
 
         try:
             if ext in IMAGE_EXTS:
@@ -1010,14 +1039,29 @@ async def process_job(job: dict):
     await resolve_channels()
 
     for idx, url in enumerate(urls, start=1):
-        status_msg = await safe_send(
-            bot,
-            chat_id,
-            f"⬇️ **Downloading link `{idx}/{total_links}`:**\n`{url}`"
-        )
+        dl_key = (chat_id, f"download_{idx}")
+        progress_tracker[dl_key] = {
+            "file_name": url[:45],
+            "current": 0,
+            "total": 0,
+            "percent": 0.0,
+            "speed": 0.0,
+            "time_left": 0.0,
+        }
 
-        # 1. Download single link
-        downloaded_files = await asyncio.to_thread(download_single_url, url, DOWN_PATH)
+        initial_dl_card = (
+            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {progress_info['total']}` links done.\n\n"
+            f"```\n{format_progress_text(progress_tracker[dl_key], typ='download')}\n```"
+        )
+        status_msg = await safe_send(bot, chat_id, initial_dl_card)
+
+        # 1. Download single link with live Telegram progress card
+        dl_tg_task = asyncio.create_task(telegram_progress_loop(dl_key, status_msg, typ="download"))
+        try:
+            downloaded_files = await asyncio.to_thread(download_single_url, url, DOWN_PATH, dl_key)
+        finally:
+            progress_tracker.pop(dl_key, None)
+            dl_tg_task.cancel()
 
         if not downloaded_files:
             await safe_delete(status_msg)
