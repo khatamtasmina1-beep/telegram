@@ -32,8 +32,7 @@ from telethon.tl.types import (
 )
 from telegram import (
     Update,
-    ReplyKeyboardMarkup,
-    KeyboardButton,
+    ReplyKeyboardRemove,
 )
 from telegram.error import RetryAfter, BadRequest
 from telegram.ext import (
@@ -82,7 +81,8 @@ FORWARD_CHANNELS = ["@twitterpanu2", "@twitterpanu3", "@twitterpanu4"]
 
 ALLOWED_USER_IDS = {2007860433}
 
-DOWN_PATH = "C:/ph/downloads"
+WORK_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWN_PATH = os.path.join(WORK_DIR, "downloads")
 MAX_BYTES_ABOVE_1080P = 2 * 1024 * 1024 * 1024  # 2 GiB
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -99,7 +99,6 @@ TELEGRAM_UPDATE_INTERVAL = 5.0   # Telegram chat message edits every 5 seconds
 UPLOAD_TIMEOUT = 1800.0          # 30 minutes for large 500MB+ videos
 # =================================================
 
-WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 SESSION_DIR = os.path.join(os.environ.get("LOCALAPPDATA", WORK_DIR), "TelegramBotSession")
 os.makedirs(SESSION_DIR, exist_ok=True)
 os.makedirs(DOWN_PATH, exist_ok=True)
@@ -108,13 +107,6 @@ SESSION_PATH = os.path.join(SESSION_DIR, "indianreelsszz_bot")
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
-
-START_BTN_TEXT = "🚀 Start Upload"
-MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    [[KeyboardButton(START_BTN_TEXT)]],
-    resize_keyboard=True,
-    is_persistent=True
-)
 
 telethon_client = TelegramClient(
     SESSION_PATH,
@@ -131,13 +123,13 @@ main_entity = None
 forward_entities = {}
 
 cpu_semaphore = asyncio.Semaphore(2)
-is_running = False
 progress_info = {"uploaded": 0, "total": 0}
 progress_tracker = {}
 tg_flood_until = 0.0
 
-# Stores URLs sent by the user (either via text message or uploaded .txt file)
-pending_urls = []
+# FIFO queue storing dicts: {"bot": bot, "chat_id": int, "message": Message, "urls": list[str]}
+job_queue: asyncio.Queue = asyncio.Queue()
+queue_worker_task = None
 
 
 # ================= URL PARSING & DOWNLOADER =================
@@ -376,9 +368,13 @@ def download_single_with_progress(url, base_opts, chosen_format, title, custom_o
         print("Saved to ✔️ : unknown location\n")
 
 
-def download_videos(urls, output_dir):
+def download_single_url(url, output_dir):
+    """Downloads a single URL into output_dir and returns list of downloaded file paths."""
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
+
+    url = url.replace("pornhub.org", "pornhub.com")
+    before_files = set(os.listdir(output_dir))
 
     base_opts = {
         "ffmpeg_location": FFMPEG_PATH,
@@ -397,32 +393,30 @@ def download_videos(urls, output_dir):
         "ignoreerrors": True,
     }
 
-    with yt_dlp.YoutubeDL({**base_opts, "no_warnings": True}) as ydl:
-        for url in urls:
-            print(f"\nChecking: {url}")
+    print(f"\nChecking: {url}")
 
-            if "hqporner.com" in url.lower():
-                direct_url, hq_title = resolve_hqporner_url(url)
-                if not direct_url:
-                    print("  -> Could not extract embedded video URL from HQPorner, skipping.")
-                    continue
-                safe_title = re.sub(r'[<>:"/\\|?*]', "_", hq_title or "hqporner_video").strip(" _")
-                custom_out = os.path.join(output_dir, f"{safe_title}.%(ext)s")
-                print(f"\nDownloading ⬇️ {safe_title}\n")
-                download_single_with_progress(
-                    direct_url,
-                    base_opts,
-                    "best",
-                    safe_title,
-                    custom_outtmpl=custom_out,
-                    referer="https://mydaddy.cc/",
-                )
-                continue
-
+    if "hqporner.com" in url.lower():
+        direct_url, hq_title = resolve_hqporner_url(url)
+        if not direct_url:
+            print("  -> Could not extract embedded video URL from HQPorner, skipping.")
+            return []
+        safe_title = re.sub(r'[<>:"/\\|?*]', "_", hq_title or "hqporner_video").strip(" _")
+        custom_out = os.path.join(output_dir, f"{safe_title}.%(ext)s")
+        print(f"\nDownloading ⬇️ {safe_title}\n")
+        download_single_with_progress(
+            direct_url,
+            base_opts,
+            "best",
+            safe_title,
+            custom_outtmpl=custom_out,
+            referer="https://mydaddy.cc/",
+        )
+    else:
+        with yt_dlp.YoutubeDL({**base_opts, "no_warnings": True}) as ydl:
             info = ydl.extract_info(url, download=False)
             if not info:
                 print("  -> Could not retrieve video info, skipping.")
-                continue
+                return []
 
             entries = info.get("entries") if "entries" in info else [info]
             for entry in entries:
@@ -433,6 +427,20 @@ def download_videos(urls, output_dir):
                 chosen_format = pick_format(entry)
                 print(f"\nDownloading ⬇️ {title}\n")
                 download_single_with_progress(target_url, base_opts, chosen_format, title)
+
+    after_files = set(os.listdir(output_dir))
+    new_media = []
+    for fname in sorted(after_files - before_files):
+        full_path = os.path.join(output_dir, fname)
+        if not os.path.isfile(full_path):
+            continue
+        ext = os.path.splitext(fname)[1].lower()
+        if ext in MEDIA_EXTS:
+            if os.path.getsize(full_path) == 0:
+                move_to_corrupted(full_path, "0 bytes")
+            else:
+                new_media.append(full_path)
+    return new_media
 
 
 # ================= PARALLEL CHUNK UPLOAD ENGINE =================
@@ -585,13 +593,16 @@ def format_progress_text(p: dict, typ: str = "upload") -> str:
     )
 
 
-async def safe_reply(update: Update, text: str, reply_markup=MAIN_KEYBOARD):
+async def safe_send(bot, chat_id: int, text: str, reply_to_message_id=None, reply_markup=None):
     for attempt in range(3):
         try:
-            return await update.message.reply_text(
-                text,
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=text,
                 parse_mode="Markdown",
+                reply_to_message_id=reply_to_message_id,
                 reply_markup=reply_markup,
+                disable_web_page_preview=True,
                 read_timeout=25,
                 write_timeout=25,
                 connect_timeout=25
@@ -599,9 +610,19 @@ async def safe_reply(update: Update, text: str, reply_markup=MAIN_KEYBOARD):
         except RetryAfter as ra:
             await asyncio.sleep(ra.retry_after + 1)
         except Exception as e:
-            logger.warning(f"[Reply retry {attempt + 1}/3] {e}")
+            logger.warning(f"[Send retry {attempt + 1}/3] {e}")
             await asyncio.sleep(2)
     return None
+
+
+async def safe_reply(update: Update, text: str, reply_markup=None):
+    return await safe_send(
+        update.get_bot(),
+        update.effective_chat.id,
+        text,
+        reply_to_message_id=update.message.message_id if update.message else None,
+        reply_markup=reply_markup,
+    )
 
 
 async def safe_edit(status_msg, text: str):
@@ -613,6 +634,7 @@ async def safe_edit(status_msg, text: str):
         await status_msg.edit_text(
             text,
             parse_mode="Markdown",
+            disable_web_page_preview=True,
             read_timeout=15,
             write_timeout=15,
             connect_timeout=15
@@ -654,7 +676,7 @@ async def telegram_progress_loop(key, status_msg):
             continue
 
         card_text = (
-            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {progress_info['total']}` files done.\n\n"
+            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {progress_info['total']}` links done.\n\n"
             f"```\n{format_progress_text(p, typ='upload')}\n```"
         )
         if card_text != last_text:
@@ -840,7 +862,7 @@ async def upload_and_wrap_media(
         }
 
         initial_card = (
-            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {progress_info['total']}` files done.\n\n"
+            f"⏳ **𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {progress_info['total']}` links done.\n\n"
             f"```\n{format_progress_text(progress_tracker[key], typ='upload')}\n```"
         )
         await safe_edit(status_msg, initial_card)
@@ -974,82 +996,54 @@ async def upload_and_wrap_media(
             tg_task.cancel()
 
 
-async def download_and_upload_task(update: Update):
-    global is_running, progress_info, pending_urls
-    status_msg = None
-    chat_id = update.effective_chat.id
+# ================= FIFO QUEUE WORKER =================
+async def process_job(job: dict):
+    """Processes every link in a single user message sequentially: download -> upload -> copy -> delete -> notify."""
+    global progress_info
+    bot = job["bot"]
+    chat_id = job["chat_id"]
+    orig_msg_id = job["message_id"]
+    urls = job["urls"]
+    total_links = len(urls)
 
-    try:
-        # Step 1: Download queued URLs if user sent any
-        if pending_urls:
-            urls_to_download = list(dict.fromkeys(pending_urls))
-            pending_urls.clear()
+    progress_info = {"uploaded": 0, "total": total_links}
+    await resolve_channels()
 
-            status_msg = await safe_reply(
-                update,
-                f"⬇️ **Downloading {len(urls_to_download)} URL(s) to `{DOWN_PATH}`...**\n"
-                f"(Check terminal for live download bar)"
-            )
-            start_dl = time.time()
-            await asyncio.to_thread(download_videos, urls_to_download, DOWN_PATH)
-            elapsed_dl = round(time.time() - start_dl, 1)
-            await safe_edit(
-                status_msg,
-                f"✅ **Download phase finished in `{elapsed_dl}s`.**\nScanning `{DOWN_PATH}` for upload..."
-            )
-        else:
-            status_msg = await safe_reply(
-                update,
-                f"ℹ️ No URL list queued — scanning `{DOWN_PATH}` for existing files..."
-            )
-
-        # Step 2: Resolve Telegram channels and scan downloaded files
-        await resolve_channels()
-
-        media_files = []
-        for f in sorted(os.listdir(DOWN_PATH)):
-            full_path = os.path.join(DOWN_PATH, f)
-            if not os.path.isfile(full_path):
-                continue
-            ext = os.path.splitext(f)[1].lower()
-            if ext not in MEDIA_EXTS:
-                continue
-            if os.path.getsize(full_path) == 0:
-                move_to_corrupted(full_path, "0 bytes")
-                continue
-            media_files.append(full_path)
-
-        total_files = len(media_files)
-        if total_files == 0:
-            await safe_delete(status_msg)
-            await safe_reply(
-                update,
-                f"No valid photos or videos found in:\n`{DOWN_PATH}`\n\nSend URLs (message or `list.txt`) and press `{START_BTN_TEXT}`."
-            )
-            return
-
-        progress_info = {"uploaded": 0, "total": total_files}
-
-        await safe_edit(
-            status_msg,
-            f"⏳ **Starting parallel upload ({PARALLEL_WORKERS}x workers) of {total_files} files...**"
+    for idx, url in enumerate(urls, start=1):
+        status_msg = await safe_send(
+            bot,
+            chat_id,
+            f"⬇️ **Downloading link `{idx}/{total_links}`:**\n`{url}`"
         )
 
-        # Step 3: Upload and forward
-        for idx, file_path in enumerate(media_files, start=1):
+        # 1. Download single link
+        downloaded_files = await asyncio.to_thread(download_single_url, url, DOWN_PATH)
+
+        if not downloaded_files:
+            await safe_delete(status_msg)
+            await safe_send(
+                bot,
+                chat_id,
+                f"⚠️ **Skipped link `{idx}/{total_links}`** (already downloaded or failed):\n`{url}`"
+            )
+            progress_info["uploaded"] += 1
+            continue
+
+        # 2. Upload, forward, and delete each file produced by this link before moving to next link
+        uploaded_count_for_link = 0
+        for file_idx, file_path in enumerate(downloaded_files, start=1):
             if not os.path.exists(file_path):
                 continue
 
             file_name = os.path.basename(file_path)
-            file_id = str(idx)
-            print(f"\n[{idx}/{total_files}] Starting: {file_name}")
+            print(f"\n[Link {idx}/{total_links} | File {file_idx}/{len(downloaded_files)}] Starting: {file_name}")
 
             while True:
                 try:
                     media = await upload_and_wrap_media(
                         file_path,
                         chat_id,
-                        file_id,
+                        f"{idx}_{file_idx}",
                         status_msg=status_msg
                     )
                     if media is None:
@@ -1057,7 +1051,7 @@ async def download_and_upload_task(update: Update):
 
                     await safe_edit(
                         status_msg,
-                        f"📤 **Sending & Copying ({idx}/{total_files}) :** `{file_name}`"
+                        f"📤 **Sending & Copying ({idx}/{total_links}) :** `{file_name}`"
                     )
 
                     uploaded_msg = await asyncio.wait_for(
@@ -1075,10 +1069,10 @@ async def download_and_upload_task(update: Update):
                     if os.path.exists(file_path):
                         os.remove(file_path)
 
-                    progress_info["uploaded"] += 1
-                    print(f"  [Done & Deleted] {file_name} ({progress_info['uploaded']}/{total_files})")
+                    uploaded_count_for_link += 1
+                    print(f"  [Done & Deleted] {file_name}")
 
-                    if idx < total_files:
+                    if file_idx < len(downloaded_files):
                         await asyncio.sleep(SINGLE_FILE_DELAY)
                     break
 
@@ -1094,23 +1088,51 @@ async def download_and_upload_task(update: Update):
                     break
 
         await safe_delete(status_msg)
-        await safe_reply(
-            update,
-            f"✅ **𝗗𝗼𝗡𝗘 𝗣𝗥𝗼𝗖𝗘𝗦𝗦𝗶𝗡𝗚 :** `{progress_info['uploaded']} / {total_files}` files uploaded to `{MAIN_CHANNEL}` and copied!"
+        progress_info["uploaded"] += 1
+
+        # 3. Standalone processing notification (NO reply) before starting next link
+        await safe_send(
+            bot,
+            chat_id,
+            f"✅ **Link `{idx}/{total_links}` downloaded, uploaded & deleted ({uploaded_count_for_link} file(s)):**\n`{url}`"
         )
 
-    except Exception as err:
-        logger.error(err)
-        await safe_delete(status_msg)
-        await safe_reply(update, f"❌ Failed: `{err}`")
-    finally:
-        is_running = False
+    # 4. All links in this message finished -> REPLY to the user's original message
+    await safe_send(
+        bot,
+        chat_id,
+        f"🎉 **All links has been downloaded & processed (`{total_links}/{total_links}`)!**",
+        reply_to_message_id=orig_msg_id
+    )
+
+
+async def queue_worker():
+    """Runs continuously in the background, processing one queued message at a time in FIFO order."""
+    while True:
+        job = await job_queue.get()
+        try:
+            await process_job(job)
+        except Exception as err:
+            logger.error(f"Queue job failed: {err}")
+            await safe_send(
+                job["bot"],
+                job["chat_id"],
+                f"❌ Error while processing job: `{err}`",
+                reply_to_message_id=job["message_id"]
+            )
+        finally:
+            job_queue.task_done()
+
+
+def ensure_worker_started():
+    global queue_worker_task
+    if queue_worker_task is None or queue_worker_task.done():
+        queue_worker_task = asyncio.create_task(queue_worker())
 
 
 # ================= TELEGRAM HANDLERS =================
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Accepts a sent .txt file (like list.txt) and queues all URLs inside."""
-    global pending_urls
+    """Accepts a sent .txt file (like list.txt), queues it in FIFO order, and starts immediately."""
     user_id = update.effective_user.id
     if user_id not in ALLOWED_USER_IDS:
         await safe_reply(update, f"Unauthorized user.\nYour Telegram ID is: `{user_id}`")
@@ -1124,50 +1146,51 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tg_file = await doc.get_file()
     raw_bytes = await tg_file.download_as_bytearray()
     text = raw_bytes.decode("utf-8", errors="ignore")
-    new_urls = extract_urls_from_text(text)
+    urls = extract_urls_from_text(text)
 
-    if not new_urls:
+    if not urls:
         await safe_reply(update, "No valid `http/https` URLs found in that `.txt` file.")
         return
 
-    before = len(pending_urls)
-    pending_urls = list(dict.fromkeys(pending_urls + new_urls))
-    added = len(pending_urls) - before
+    position = job_queue.qsize() + 1
+    await job_queue.put({
+        "bot": context.bot,
+        "chat_id": update.effective_chat.id,
+        "message_id": update.message.message_id,
+        "urls": urls,
+    })
+    ensure_worker_started()
 
     await safe_reply(
         update,
-        f"📄 Loaded `{doc.file_name}` — added **{added}** new URL(s).\n"
-        f"Total queued: **{len(pending_urls)}**.\n\n"
-        f"Tap **{START_BTN_TEXT}** to download & upload."
+        f"📄 Queued `{doc.file_name}` (**{len(urls)}** link(s)) — starting in order (queue position #{position})."
     )
 
 
 async def handle_url_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Accepts URLs pasted directly in a Telegram chat message."""
-    global pending_urls
+    """Accepts URLs pasted directly in a Telegram chat message, queues them in FIFO order, and starts immediately."""
     user_id = update.effective_user.id
     if user_id not in ALLOWED_USER_IDS:
         await safe_reply(update, f"Unauthorized user.\nYour Telegram ID is: `{user_id}`")
         return
 
     text = update.message.text or ""
-    if text.strip() == START_BTN_TEXT:
-        await trigger_upload(update, context)
+    urls = extract_urls_from_text(text)
+    if not urls:
         return
 
-    new_urls = extract_urls_from_text(text)
-    if not new_urls:
-        return
-
-    before = len(pending_urls)
-    pending_urls = list(dict.fromkeys(pending_urls + new_urls))
-    added = len(pending_urls) - before
+    position = job_queue.qsize() + 1
+    await job_queue.put({
+        "bot": context.bot,
+        "chat_id": update.effective_chat.id,
+        "message_id": update.message.message_id,
+        "urls": urls,
+    })
+    ensure_worker_started()
 
     await safe_reply(
         update,
-        f"🔗 Added **{added}** new URL(s) from your message.\n"
-        f"Total queued: **{len(pending_urls)}**.\n\n"
-        f"Tap **{START_BTN_TEXT}** to download & upload."
+        f"🔗 Queued **{len(urls)}** link(s) — starting in order (queue position #{position})."
     )
 
 
@@ -1179,35 +1202,21 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await safe_reply(
         update,
-        f"Ready! Send a **`.txt` file** (like `list.txt`) or **paste URLs directly** in chat.\n"
-        f"Currently queued: **{len(pending_urls)}** URL(s).\n\n"
-        f"When ready, tap **{START_BTN_TEXT}**."
+        "Ready! Send a **`.txt` file** (like `list.txt`) or **paste URLs directly** in chat.\n"
+        "Downloads and uploads will start automatically in strict queue order, one link at a time.",
+        reply_markup=ReplyKeyboardRemove()
     )
-
-
-async def trigger_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global is_running
-    user_id = update.effective_user.id
-
-    if user_id not in ALLOWED_USER_IDS:
-        await safe_reply(update, f"Unauthorized user.\nYour Telegram ID is: `{user_id}`")
-        return
-
-    await safe_delete(update.message)
-
-    if is_running:
-        return
-
-    is_running = True
-    asyncio.create_task(download_and_upload_task(update))
 
 
 async def post_init(application):
     await resolve_channels()
+    ensure_worker_started()
     print(f"Connected to Telegram & resolved {MAIN_CHANNEL} + {len(forward_entities)} forward channels!")
 
 
 async def post_shutdown(application):
+    if queue_worker_task and not queue_worker_task.done():
+        queue_worker_task.cancel()
     if telethon_client.is_connected():
         await telethon_client.disconnect()
 
@@ -1235,7 +1244,6 @@ def main():
     )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{START_BTN_TEXT}$"), trigger_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url_message))
     app.run_polling()
 
